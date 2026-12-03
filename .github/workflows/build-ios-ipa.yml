@@ -1,4 +1,4 @@
-name: Build GlacierWatch iOS IPA (iPhone 17 Pro Max / ROOTshell & AppStore)
+name: Build GlacierWatch iOS IPA (i4Tools FreeSign & Full HealthKit)
 
 on:
   workflow_dispatch:
@@ -28,15 +28,37 @@ jobs:
         run: |
           brew install xcodegen ldid
 
-      - name: Show Xcode version
-        run: |
-          xcodebuild -version
-
       - name: Generate Xcode project
         run: |
           xcodegen generate --spec project.yml
 
-      - name: Build unsigned iOS app & MessageFilterExtension
+      # 1. 爱思助手 / 免费 Apple ID 必过专用版（纯主 App、零扩展、零受限 Entitlements、不加 ldid 污染）
+      - name: Build i4Tools Free-Sign IPA (No Extensions / No Restricted Entitlements)
+        env:
+          CONFIG: ${{ github.event.inputs.build_variant || 'Release-Lab' }}
+        run: |
+          xcodebuild \
+            -project GlacierWatch.xcodeproj \
+            -scheme GlacierWatchFreeSign \
+            -configuration "$CONFIG" \
+            -sdk iphoneos \
+            -derivedDataPath build-free \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+          APP_FREE="build-free/Build/Products/${CONFIG}-iphoneos/GlacierWatch.app"
+          test -d "$APP_FREE"
+          rm -rf "$APP_FREE/_CodeSignature" "$APP_FREE/PlugIns"
+          mkdir -p dist-free/Payload
+          cp -R "$APP_FREE" dist-free/Payload/
+          cd dist-free
+          zip -qry "GlacierWatch-i4Tools-FreeSign.ipa" Payload
+          ls -lh "GlacierWatch-i4Tools-FreeSign.ipa"
+
+      # 2. 完整权限版（含原生 HealthKit + MessageFilterExtension，供付费个人证书 / 巨魔使用）
+      - name: Build Full HealthKit + SMS Extension IPA
         env:
           CONFIG: ${{ github.event.inputs.build_variant || 'Release-Lab' }}
         run: |
@@ -45,38 +67,40 @@ jobs:
             -scheme GlacierWatch \
             -configuration "$CONFIG" \
             -sdk iphoneos \
-            -derivedDataPath build \
+            -derivedDataPath build-full \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=YES \
             build
 
-      - name: Embed HealthKit & AppGroup entitlements via ldid & Package IPA / TIPA
-        env:
-          CONFIG: ${{ github.event.inputs.build_variant || 'Release-Lab' }}
-        run: |
-          APP_PATH="build/Build/Products/${CONFIG}-iphoneos/GlacierWatch.app"
-          EXT_BIN="$APP_PATH/PlugIns/MessageFilterExtension.appex/MessageFilterExtension"
-          test -d "$APP_PATH"
-
+          APP_FULL="build-full/Build/Products/${CONFIG}-iphoneos/GlacierWatch.app"
+          EXT_BIN="$APP_FULL/PlugIns/MessageFilterExtension.appex/MessageFilterExtension"
+          test -d "$APP_FULL"
           if [ -f "$EXT_BIN" ]; then
             ldid -SMessageFilterExtension/MessageFilterExtension.entitlements "$EXT_BIN"
           fi
-          ldid -SGlacierWatch/Resources/GlacierWatch.entitlements "$APP_PATH/GlacierWatch"
+          ldid -SGlacierWatch/Resources/GlacierWatch.entitlements "$APP_FULL/GlacierWatch"
 
-          mkdir -p dist/Payload
-          cp -R "$APP_PATH" dist/Payload/
-          cd dist
-          zip -qry "GlacierWatch-${CONFIG}.ipa" Payload
-          cp "GlacierWatch-${CONFIG}.ipa" "GlacierWatch-${CONFIG}.tipa"
-          ls -lh "GlacierWatch-${CONFIG}.ipa" "GlacierWatch-${CONFIG}.tipa"
+          mkdir -p dist-full/Payload
+          cp -R "$APP_FULL" dist-full/Payload/
+          cd dist-full
+          zip -qry "GlacierWatch-Full-HealthKit.ipa" Payload
+          cp "GlacierWatch-Full-HealthKit.ipa" "GlacierWatch-Full-HealthKit.tipa"
+          ls -lh "GlacierWatch-Full-HealthKit.ipa"
 
-      - name: Upload IPA & TIPA Artifacts
+      - name: Upload i4Tools FreeSign IPA
         uses: actions/upload-artifact@v4
         with:
-          name: GlacierWatch-${{ github.event.inputs.build_variant || 'Release-Lab' }}
+          name: GlacierWatch-i4Tools-FreeSign
+          path: dist-free/GlacierWatch-i4Tools-FreeSign.ipa
+          retention-days: 30
+
+      - name: Upload Full HealthKit IPA & TIPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: GlacierWatch-Full-HealthKit
           path: |
-            dist/*.ipa
-            dist/*.tipa
+            dist-full/*.ipa
+            dist-full/*.tipa
           retention-days: 30

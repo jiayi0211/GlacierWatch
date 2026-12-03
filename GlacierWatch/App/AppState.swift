@@ -284,9 +284,38 @@ final class AppState: ObservableObject {
                 appendLog(.rx, "HealthKit 全量提交成功: \(summary)")
                 showToast(summary, icon: "heart.fill")
             } catch {
+                #if FREE_SIGN_NO_HEALTHKIT
+                exportHealthPayloadToClipboard()
+                appendLog(.info, "免费自签兜底：已复制睡眠四分期与体能 JSON 到剪贴板（可由快捷指令写入 Apple 健康）")
+                showToast("已复制健康 JSON 到剪贴板，可用快捷指令写入 Apple 健康", icon: "doc.on.clipboard.fill")
+                #else
                 appendLog(.warn, "HealthKit 写入失败: \(error.localizedDescription)")
                 showToast("写入失败：请在系统健康中授予权限", icon: "exclamationmark.triangle.fill")
+                #endif
             }
+        }
+    }
+
+    func exportHealthPayloadToClipboard() {
+        let night = activeSleepNight
+        let payload: [String: Any] = [
+            "sleepScore": night.score,
+            "totalSleepMinutes": night.totalAsleepMinutes,
+            "deepMinutes": night.minutes(for: .deep),
+            "coreMinutes": night.minutes(for: .core),
+            "remMinutes": night.minutes(for: .rem),
+            "awakeMinutes": night.minutes(for: .awake),
+            "heartRateBPM": dailySnapshot.currentHeartRate,
+            "restingHR": dailySnapshot.restingHeartRate,
+            "spo2Percent": dailySnapshot.latestSpO2,
+            "hrvSDNNMs": dailySnapshot.stress.hrvSDNNMs,
+            "stressAverage": dailySnapshot.stress.averageStress,
+            "vo2Max": dailySnapshot.vo2Max,
+            "steps": dailySnapshot.todaySteps
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]),
+           let str = String(data: data, encoding: .utf8) {
+            UIPasteboard.general.string = str
         }
     }
 

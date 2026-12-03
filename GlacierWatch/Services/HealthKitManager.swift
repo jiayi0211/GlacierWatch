@@ -54,6 +54,11 @@ final class HealthKitManager: ObservableObject {
     }
 
     private func ensureAuthorized() async throws {
+        #if FREE_SIGN_NO_HEALTHKIT
+        throw NSError(domain: "GlacierWatch.HealthKit", code: 10, userInfo: [
+            NSLocalizedDescriptionKey: "当前为爱思免费自签版（苹果限制免费账号开启 HealthKit），已自动将睡眠与体能 JSON 复制到剪贴板，可直接用 iPhone「快捷指令」写入 Apple 健康。"
+        ])
+        #else
         guard isHealthDataAvailable else {
             throw NSError(domain: "GlacierWatch.HealthKit", code: 1, userInfo: [NSLocalizedDescriptionKey: "当前设备不支持 HealthKit"])
         }
@@ -63,6 +68,7 @@ final class HealthKitManager: ObservableObject {
                 throw NSError(domain: "GlacierWatch.HealthKit", code: 2, userInfo: [NSLocalizedDescriptionKey: "未获得 Apple 健康写入权限"])
             }
         }
+        #endif
     }
 
     func saveSleepNight(_ night: SleepNightSummary) async throws -> Int {

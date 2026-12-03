@@ -19,7 +19,7 @@ settings:
     TARGETED_DEVICE_FAMILY: "1"
     SUPPORTS_MACCATALYST: NO
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "1"
+    CURRENT_PROJECT_VERSION: "2"
     GENERATE_INFOPLIST_FILE: NO
     DEVELOPMENT_LANGUAGE: zh-Hans
   configs:
@@ -31,6 +31,7 @@ settings:
       SWIFT_ACTIVE_COMPILATION_CONDITIONS: ""
 
 targets:
+  # 1. 完整权限版（含原生 HealthKit + 短信过滤扩展，适用于付费个人证书 / 巨魔 / App Store）
   GlacierWatch:
     type: application
     platform: iOS
@@ -56,6 +57,35 @@ targets:
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
         ENABLE_BITCODE: NO
+
+  # 2. 爱思助手 / 免费 Apple ID 专用版（无 HealthKit/AppGroup 受限权限、无 PlugIns 扩展，100% 必过免费自签！）
+  GlacierWatchFreeSign:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: GlacierWatch
+        excludes:
+          - "**/*.md"
+      - path: Shared
+    info:
+      path: GlacierWatch/Resources/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.glacierwatch.k65freesign
+        PRODUCT_NAME: GlacierWatch
+        INFOPLIST_FILE: GlacierWatch/Resources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+        ENABLE_BITCODE: NO
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "DEBUG ENABLE_PROTOCOL_LAB FREE_SIGN_NO_HEALTHKIT"
+        Release-Lab:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "ENABLE_PROTOCOL_LAB FREE_SIGN_NO_HEALTHKIT"
+        Release-AppStore:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "FREE_SIGN_NO_HEALTHKIT"
 
   MessageFilterExtension:
     type: app-extension
@@ -89,10 +119,11 @@ schemes:
     archive:
       config: Release-Lab
 
-  GlacierWatch-AppStore:
+  GlacierWatchFreeSign:
     build:
       targets:
-        GlacierWatch: all
-        MessageFilterExtension: all
+        GlacierWatchFreeSign: all
+    run:
+      config: Debug
     archive:
-      config: Release-AppStore
+      config: Release-Lab
