@@ -1,0 +1,82 @@
+name: Build GlacierWatch iOS IPA (iPhone 17 Pro Max / ROOTshell & AppStore)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_variant:
+        description: "构建变体（Release-Lab 含协议实验室；Release-AppStore 为上架纯净版）"
+        required: true
+        default: "Release-Lab"
+        type: choice
+        options:
+          - Release-Lab
+          - Release-AppStore
+          - Debug
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen and ldid
+        run: |
+          brew install xcodegen ldid
+
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate --spec project.yml
+
+      - name: Build unsigned iOS app & MessageFilterExtension
+        env:
+          CONFIG: ${{ github.event.inputs.build_variant || 'Release-Lab' }}
+        run: |
+          xcodebuild \
+            -project GlacierWatch.xcodeproj \
+            -scheme GlacierWatch \
+            -configuration "$CONFIG" \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Embed HealthKit & AppGroup entitlements via ldid & Package IPA / TIPA
+        env:
+          CONFIG: ${{ github.event.inputs.build_variant || 'Release-Lab' }}
+        run: |
+          APP_PATH="build/Build/Products/${CONFIG}-iphoneos/GlacierWatch.app"
+          EXT_BIN="$APP_PATH/PlugIns/MessageFilterExtension.appex/MessageFilterExtension"
+          test -d "$APP_PATH"
+
+          if [ -f "$EXT_BIN" ]; then
+            ldid -SMessageFilterExtension/MessageFilterExtension.entitlements "$EXT_BIN"
+          fi
+          ldid -SGlacierWatch/Resources/GlacierWatch.entitlements "$APP_PATH/GlacierWatch"
+
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          cd dist
+          zip -qry "GlacierWatch-${CONFIG}.ipa" Payload
+          cp "GlacierWatch-${CONFIG}.ipa" "GlacierWatch-${CONFIG}.tipa"
+          ls -lh "GlacierWatch-${CONFIG}.ipa" "GlacierWatch-${CONFIG}.tipa"
+
+      - name: Upload IPA & TIPA Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: GlacierWatch-${{ github.event.inputs.build_variant || 'Release-Lab' }}
+          path: |
+            dist/*.ipa
+            dist/*.tipa
+          retention-days: 30
