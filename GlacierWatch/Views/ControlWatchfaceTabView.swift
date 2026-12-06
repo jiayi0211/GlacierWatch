@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ControlWatchfaceTabView: View {
     @Environment(\.colorScheme) private var scheme
@@ -8,8 +9,10 @@ struct ControlWatchfaceTabView: View {
     @State private var smsTestSample: String = "【某商城】限时特惠满300减80优惠券已到账，拒收请回T退订"
     @State private var showAddAlarmSheet: Bool = false
     @State private var showBodyProfileSheet: Bool = false
+    @State private var showWatchfaceFileImporter: Bool = false
     @State private var newAlarmDate: Date = Calendar.current.date(bySettingHour: 7, minute: 30, second: 0, of: Date()) ?? Date()
     @State private var newAlarmLabel: String = "每天"
+    @State private var newAlarmRepeatMask: UInt8 = 0x7F
 
     var body: some View {
         NavigationStack {
@@ -28,10 +31,9 @@ struct ControlWatchfaceTabView: View {
                         switch app.selectedControlSubTab {
                         case .commute:
                             transitGuardCard
-                            nfcTransitCard
-                            weatherPushCard
                             watchfaceCard
-                            sideButtonAndCalendarCard
+                            nfcTransitCard
+                            calendarSyncCard
 
                         case .filter:
                             appMessageFilterCard
@@ -95,22 +97,42 @@ struct ControlWatchfaceTabView: View {
                 Form {
                     DatePicker("闹钟时间", selection: $newAlarmDate, displayedComponents: .hourAndMinute)
                         .datePickerStyle(.wheel)
-                    TextField("备注标签（例如：工作日）", text: $newAlarmLabel)
+                    Picker("重复周期", selection: $newAlarmRepeatMask) {
+                        Text("每天").tag(UInt8(0x7F))
+                        Text("工作日").tag(UInt8(0b0011111))
+                        Text("仅一次").tag(UInt8(0))
+                    }
+                    .pickerStyle(.segmented)
+                    TextField("备注标签（例如：起床）", text: $newAlarmLabel)
                 }
                 .navigationTitle("添加手表闹钟")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("取消") { showAddAlarmSheet = false } }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("下发") {
+                        Button("写入手表") {
                             let comps = Calendar.current.dateComponents([.hour, .minute], from: newAlarmDate)
-                            app.addAlarm(hour: comps.hour ?? 7, minute: comps.minute ?? 30, label: newAlarmLabel)
+                            app.addAlarm(hour: comps.hour ?? 7, minute: comps.minute ?? 30, label: newAlarmLabel, repeatMask: newAlarmRepeatMask)
                             showAddAlarmSheet = false
                         }
                     }
                 }
             }
             .navigationViewStyle(.stack)
+        }
+        .fileImporter(
+            isPresented: $showWatchfaceFileImporter,
+            allowedContentTypes: [.data],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                if let url = urls.first {
+                    app.installWatchfaceBinary(from: url)
+                }
+            case .failure(let err):
+                app.showToast("选择表盘文件取消：\(err.localizedDescription)", icon: "exclamationmark.triangle.fill")
+            }
         }
         .sheet(isPresented: $showBodyProfileSheet) {
             NavigationView {
@@ -294,12 +316,17 @@ struct ControlWatchfaceTabView: View {
                     Spacer()
                     Button("测广告") {
                         smsTestSample = "【某商城】限时特惠满300减80优惠券已到账，拒收请回T退订"
+                        let v = app.smsFilterRules.evaluate(body: smsTestSample)
+                        app.testSMSRuleOnWatch(sample: smsTestSample, verdict: v)
                     }
                     .font(.system(size: 10.5, weight: .semibold))
-                    Button("测验证码") {
+                    Button("测验证码(震表)") {
                         smsTestSample = "【顺丰速运】您的取件验证码为 482910，5分钟内有效。"
+                        let v = app.smsFilterRules.evaluate(body: smsTestSample)
+                        app.testSMSRuleOnWatch(sample: smsTestSample, verdict: v)
                     }
                     .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(GlacierTheme.mint)
                 }
 
                 TextField("输入任意短信文本测试…", text: $smsTestSample)
@@ -333,37 +360,72 @@ struct ControlWatchfaceTabView: View {
     private var watchfaceCard: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack {
-                Text("已安装表盘（真机实时切换）")
+                Text("手表表盘管理（真机切换 & 刷入）")
                     .font(.system(size: 13.5, weight: .bold))
                 Spacer()
                 Button {
-                    app.refreshInstalledWatchfaces()
+                    showWatchfaceFileImporter = true
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise")
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus.circle.fill")
                             .font(.system(size: 10.5, weight: .bold))
-                        Text("刷新真表表盘")
-                            .font(.system(size: 11, weight: .semibold))
+                        Text("刷入 .bin")
+                            .font(.system(size: 11, weight: .bold))
                     }
-                    .foregroundColor(GlacierTheme.deepBlue)
+                    .foregroundColor(.white)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4.5)
-                    .background(Capsule().fill(GlacierTheme.accentBlue.opacity(0.14)))
+                    .background(Capsule().fill(GlacierTheme.accentBlue))
                 }
                 .buttonStyle(.plain)
+                .disabled(app.ble.watchfaceUploadProgress != nil)
+
+                Button {
+                    app.refreshInstalledWatchfaces()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(GlacierTheme.deepBlue)
+                        .padding(6)
+                        .background(Circle().fill(GlacierTheme.accentBlue.opacity(0.14)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("刷新真表表盘")
+            }
+
+            if let progress = app.ble.watchfaceUploadProgress {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text(app.ble.watchfaceUploadStatus ?? "正在写入自定义表盘…")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(GlacierTheme.accentBlue)
+                        Spacer()
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundColor(GlacierTheme.accentBlue)
+                    }
+                    ProgressView(value: progress)
+                        .tint(GlacierTheme.accentBlue)
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GlacierTheme.accentBlue.opacity(0.08)))
+            } else if let statusText = app.ble.watchfaceUploadStatus {
+                Text(statusText)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.secondary)
             }
 
             if !app.ble.installedWatchfaces.isEmpty {
                 installedWatchfaceListSection
                 Divider().opacity(0.5)
             } else {
-                Text("连表完成加密握手后自动加载真表内全部已安装表盘，轻点即可秒切物理屏幕表盘。")
+                Text("连表完成加密握手后自动加载真表内全部已安装表盘；点右上角「刷入 .bin」可直接导入 Redmi Watch 2 第三方 .bin 表盘文件通过 0055 通道写入手表。")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
             }
 
             HStack {
-                Text("3D 舞台预览外观")
+                Text("首页 3D 舞台预览外观")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(.secondary)
                 Spacer()
@@ -385,8 +447,14 @@ struct ControlWatchfaceTabView: View {
                                 weatherText: "\(Int(app.weather.currentWeather.temperatureC.rounded()))°",
                                 sleepDurationText: app.activeSleepNight.compactDuration
                             )
-                            .frame(width: 54, height: 68)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .frame(width: 104, height: 128)
+                            .scaleEffect(56.0 / 104.0)
+                            .frame(width: 56, height: 69)
+                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .stroke(Color.white.opacity(0.12), lineWidth: 0.6)
+                            )
                             Text(style.displayName).font(.system(size: 10.5, weight: .semibold)).foregroundColor(.primary).lineLimit(1)
                         }
                         .frame(maxWidth: .infinity)
@@ -444,6 +512,20 @@ struct ControlWatchfaceTabView: View {
 
                 Spacer()
 
+                if item.canDelete && !item.isActive {
+                    Button {
+                        app.deleteInstalledWatchface(item)
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(GlacierTheme.heartRed.opacity(0.85))
+                            .padding(6)
+                            .background(Circle().fill(GlacierTheme.heartRed.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("删除用户表盘 \(item.displayTitle)")
+                }
+
                 Text(item.isActive ? "已启用" : "切换")
                     .font(.system(size: 11.5, weight: .bold))
                     .foregroundColor(item.isActive ? GlacierTheme.mint : GlacierTheme.deepBlue)
@@ -468,89 +550,11 @@ struct ControlWatchfaceTabView: View {
         .buttonStyle(.plain)
     }
 
-    private var weatherPushCard: some View {
-        let w = app.weather.currentWeather
-        let hourNow = Double(Calendar.current.component(.hour, from: Date())) + Double(Calendar.current.component(.minute, from: Date())) / 60.0
-        let solarProgress = min(0.95, max(0.05, (hourNow - 6.3) / 12.2))
-
-        return VStack(alignment: .leading, spacing: 11) {
-            HStack(alignment: .top, spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(w.cityName)
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(.secondary)
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("\(Int(w.temperatureC.rounded()))°")
-                            .font(.system(size: 32, weight: .light))
-                            .monospacedDigit()
-                        Text("\(w.conditionText) · \(Int(w.minTempC.rounded()))° / \(Int(w.maxTempC.rounded()))°")
-                            .font(.footnote.weight(.medium))
-                            .foregroundColor(.secondary)
-                    }
-                }
-                Spacer()
-                Button { app.refreshAndPushWeather() } label: {
-                    Text(app.weather.isFetching ? "拉取中…" : "推表")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(scheme == .dark ? .black : .white)
-                        .fixedSize()
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 7)
-                        .background(Capsule().fill(scheme == .dark ? Color.white : Color(red: 0.08, green: 0.09, blue: 0.12)))
-                }
-                .buttonStyle(ApplePressButtonStyle())
-                .disabled(app.weather.isFetching)
-            }
-
-            SolarDaylightArcView(
-                sunriseText: w.sunriseText ?? "06:18",
-                sunsetText: w.sunsetText ?? "18:42",
-                progress: solarProgress
-            )
-
-            HStack(spacing: 14) {
-                if let feels = w.apparentTempC {
-                    Text("体感 \(Int(feels.rounded()))°")
-                }
-                if let uv = w.uvIndexMax {
-                    Text(String(format: "UV %.0f", uv))
-                }
-                if let rain = w.precipProbability {
-                    Text("降水 \(rain)%")
-                }
-                Spacer()
-                Text("\(Int(w.pressureHPa.rounded())) hPa")
-            }
-            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-            .foregroundColor(.secondary)
-        }
-        .skyGlassCard(cornerRadius: 22, padding: 16)
-    }
-
-    private var sideButtonAndCalendarCard: some View {
+    private var calendarSyncCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("手表侧键快捷启动（实证接口）").font(.system(size: 13.5, weight: .bold))
-                Spacer()
-                Text(app.settings.sideButtonShortcut.rawValue).font(.system(size: 11)).foregroundColor(.secondary)
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(SideButtonShortcut.allCases) { item in
-                        let active = app.settings.sideButtonShortcut == item
-                        Button(item.rawValue) { app.selectSideButton(item) }
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(active ? .white : .primary)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(Capsule().fill(active ? GlacierTheme.accentBlue : Color.secondary.opacity(0.12)))
-                    }
-                }
-            }
-            Divider()
-            HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("同步 iPhone 真实日历（EventKit）").font(.system(size: 13, weight: .semibold))
+                    Text("同步 iPhone 真实日历（EventKit）").font(.system(size: 13.5, weight: .bold))
                     if let next = app.calendar.upcomingEvents.first {
                         Text("下一条：\(next.formattedStart) \(next.title)（共 \(app.calendar.upcomingEvents.count) 条）")
                             .font(.system(size: 10.5))
@@ -801,14 +805,31 @@ struct ControlWatchfaceTabView: View {
     private var alarmsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("手表闹钟").font(.system(size: 13.5, weight: .bold))
+                Text("手表闹钟（双向同步）").font(.system(size: 13.5, weight: .bold))
                 Spacer()
+                Button {
+                    app.refreshAlarmsFromWatch()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(GlacierTheme.deepBlue)
+                        .padding(6)
+                        .background(Circle().fill(GlacierTheme.accentBlue.opacity(0.14)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("刷新真表闹钟")
+
                 Button("+ 添加闹钟") { showAddAlarmSheet = true }
                     .font(.system(size: 11.5, weight: .bold))
-                    .foregroundColor(GlacierTheme.deepBlue)
+                    .foregroundColor(.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(Capsule().fill(GlacierTheme.accentBlue.opacity(0.14)))
+                    .background(Capsule().fill(GlacierTheme.accentBlue))
+            }
+            if app.alarms.isEmpty {
+                Text("手表当前暂无闹钟，点右上角「+ 添加闹钟」即可直接写入 Redmi Watch 2。")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
             }
             ForEach(app.alarms) { alarm in
                 HStack {

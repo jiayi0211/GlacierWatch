@@ -19,6 +19,8 @@ final class WatchBLEManager: NSObject, ObservableObject {
     @Published var availableWriteChannels: [K65WriteChannel] = []
     @Published var installedWatchfaces: [InstalledWatchfaceItem] = []
     @Published var isAuthenticated: Bool = false
+    @Published var watchfaceUploadProgress: Double? = nil
+    @Published var watchfaceUploadStatus: String? = nil
 
     var onLog: ((BLELogEntry.Direction, String) -> Void)?
     var onIncomingPayload: ((Data) -> Void)?
@@ -68,6 +70,19 @@ final class WatchBLEManager: NSObject, ObservableObject {
     // L1 Activity Multi-Packet ACK State (0x0053)
     private var actExpectedChunks: Int = 0
     private var actReceivedCount: Int = 0
+
+    // L1 Watchface Mass DataUpload State (0x0055, incrementNonce = false)
+    private var pendingUploadWatchfaceID: String?
+    private var pendingUploadWatchfaceName: String?
+    private var pendingUploadData: Data?
+    private var uploadPartsQueue: [Data] = []
+    private var uploadTotalParts: Int = 0
+    private var uploadSentParts: Int = 0
+    private var uploadWaitingAck: Bool = false
+    private var uploadSendingChunked: Bool = false
+    private var uploadCurrentStream: Data?
+    private var uploadChunkPayloadSize: Int = 242
+    private var uploadAckTimeoutWorkItem: DispatchWorkItem?
 
     private static let singlePacketAck = Data([0x00, 0x00, 0x03, 0x00])
     private static let chunkStartAck   = Data([0x00, 0x00, 0x01, 0x01])
@@ -666,6 +681,254 @@ final class WatchBLEManager: NSObject, ObservableObject {
         peripheral.writeValue(ack, for: char, type: writeType)
     }
 
+    // MARK: - Custom `.bin` Watchface Mass Upload (`4,4` -> `22,0` -> `0xFE95/0x0055`)
+
+    /// 启动自定义 `.bin` 表盘文件刷入（返回 nil 表示已开始，返回字符串表示校验失败原因）
+    func startWatchfaceBinaryInstall(data: Data, fallbackName: String) -> String? {
+        guard let peripheral = activePeripheral, peripheral.state == .connected, isAuthenticated else {
+            return "请先连接 Redmi Watch 2 并完成加密握手"
+        }
+        guard uploadCharacteristic != nil else {
+            return "手表未暴露 FE95/0055 表盘传输通道，请重新连接手表"
+        }
+        guard watchfaceUploadProgress == nil else {
+            return "已有表盘正在刷入中，请等待完成"
+        }
+        guard let parsed = XiaomiWearProtocol.parseWatchfaceBinary(data, fallbackName: fallbackName) else {
+            return "文件不是有效的小米/红米 .bin 表盘包（缺少 5A A5 头部标识）"
+        }
+
+        pendingUploadWatchfaceID = parsed.id
+        pendingUploadWatchfaceName = parsed.name
+        pendingUploadData = data
+        uploadPartsQueue.removeAll()
+        uploadTotalParts = 0
+        uploadSentParts = 0
+        uploadWaitingAck = false
+        uploadSendingChunked = false
+        uploadCurrentStream = nil
+        watchfaceUploadProgress = 0.02
+        watchfaceUploadStatus = "正在向手表申请刷入「\(parsed.name)」…"
+        onLog?(.info, "[表盘安装] 解析成功 id=\(parsed.id) name=\(parsed.name) size=\(data.count)B，发送 (4,4) 准备请求")
+
+        sendCommand(XiaomiWearProtocol.buildWatchfaceInstallPrepare(id: parsed.id, size: data.count))
+        return nil
+    }
+
+    private func cancelWatchfaceUpload(status: String?) {
+        uploadAckTimeoutWorkItem?.cancel()
+        uploadAckTimeoutWorkItem = nil
+        pendingUploadWatchfaceID = nil
+        pendingUploadWatchfaceName = nil
+        pendingUploadData = nil
+        uploadPartsQueue.removeAll()
+        uploadTotalParts = 0
+        uploadSentParts = 0
+        uploadWaitingAck = false
+        uploadSendingChunked = false
+        uploadCurrentStream = nil
+        watchfaceUploadProgress = nil
+        watchfaceUploadStatus = status
+    }
+
+    private func beginMassUploadParts(resumePosition: Int, chunkSize: Int) {
+        guard let data = pendingUploadData else { return }
+        let safeResume = max(0, min(data.count, resumePosition))
+        let md5 = XiaomiWearProtocol.md5Digest(data)
+
+        // 对齐 XiaomiDataUploadService.java:136-153: [0x00, type(16), md5(16B), totalSize(u32 LE), slice] + crc32(u32 LE)
+        var body = Data([0x00, 16])
+        body.append(md5)
+        var lenLE = UInt32(data.count).littleEndian
+        withUnsafeBytes(of: &lenLE) { body.append(contentsOf: $0) }
+        body.append(data.subdata(in: safeResume..<data.count))
+
+        var crcLE = XiaomiWearProtocol.crc32(body).littleEndian
+        var payload = body
+        withUnsafeBytes(of: &crcLE) { payload.append(contentsOf: $0) }
+
+        let partSize = max(64, chunkSize - 4)
+        let totalParts = max(1, (payload.count + partSize - 1) / partSize)
+        var parts: [Data] = []
+        parts.reserveCapacity(totalParts)
+
+        for i in 0..<totalParts {
+            let currentPart = i + 1
+            let start = i * partSize
+            let end = min(start + partSize, payload.count)
+            let totU16 = UInt16(totalParts)
+            let curU16 = UInt16(currentPart)
+            var part = Data([
+                UInt8(totU16 & 0xFF), UInt8((totU16 >> 8) & 0xFF),
+                UInt8(curU16 & 0xFF), UInt8((curU16 >> 8) & 0xFF)
+            ])
+            part.append(payload.subdata(in: start..<end))
+            parts.append(part)
+        }
+
+        uploadPartsQueue = parts
+        uploadTotalParts = totalParts
+        uploadSentParts = 0
+        uploadWaitingAck = false
+        uploadSendingChunked = false
+        uploadCurrentStream = nil
+        watchfaceUploadProgress = 0.05
+        watchfaceUploadStatus = "正在写入表盘 0/\(totalParts)…"
+        onLog?(.info, "[0055 上传] 启动分块写入：总长 \(payload.count)B，共 \(totalParts) 块 (chunkSize=\(chunkSize))")
+        drainUploadQueue()
+    }
+
+    private func drainUploadQueue() {
+        guard !uploadWaitingAck && !uploadSendingChunked else { return }
+        guard !uploadPartsQueue.isEmpty else { return }
+        guard let peripheral = activePeripheral,
+              peripheral.state == .connected,
+              let uploadChar = uploadCharacteristic,
+              let keys = sessionKeys else {
+            cancelWatchfaceUpload(status: "蓝牙已断开，表盘写入中断")
+            return
+        }
+
+        let part = uploadPartsQueue.removeFirst()
+        // 对齐 XiaomiBleProtocolV1.java:119 (incrementNonce = false -> 固定使用 index = 0 加密)
+        guard let encrypted = XiaomiCrypto.encryptPayload(part, keys: keys, index: 0) else {
+            cancelWatchfaceUpload(status: "表盘分块加密失败")
+            return
+        }
+
+        let maxWrite = max(20, min(244, peripheral.maximumWriteValueLength(for: .withoutResponse)))
+        if encrypted.count + 6 <= maxWrite {
+            var pkt = Data([0x00, 0x00, 0x02, 0x01, 0x00, 0x00])
+            pkt.append(encrypted)
+            uploadWaitingAck = true
+            scheduleUploadTimeout(delay: 3.0)
+            peripheral.writeValue(pkt, for: uploadChar, type: .withoutResponse)
+        } else {
+            let chunkPayloadSize = max(18, maxWrite - 2)
+            let totalChunks = UInt16((encrypted.count + chunkPayloadSize - 1) / chunkPayloadSize)
+            uploadCurrentStream = encrypted
+            uploadChunkPayloadSize = chunkPayloadSize
+            uploadSendingChunked = true
+            let startReq = Data([
+                0x00, 0x00, 0x00, 0x01,
+                UInt8(totalChunks & 0xFF),
+                UInt8((totalChunks >> 8) & 0xFF)
+            ])
+            scheduleUploadTimeout(delay: 3.0)
+            peripheral.writeValue(startReq, for: uploadChar, type: .withoutResponse)
+        }
+    }
+
+    private func sendUploadChunks(indices: [Int]? = nil) {
+        guard let stream = uploadCurrentStream,
+              let peripheral = activePeripheral,
+              peripheral.state == .connected,
+              let uploadChar = uploadCharacteristic else {
+            cancelWatchfaceUpload(status: "表盘传输中断")
+            return
+        }
+        let chunkSize = uploadChunkPayloadSize
+        let totalCount = (stream.count + chunkSize - 1) / chunkSize
+        let targetIndices = indices ?? Array(1...max(1, totalCount))
+        scheduleUploadTimeout(delay: 4.0)
+
+        for oneBased in targetIndices {
+            let zeroIdx = oneBased - 1
+            guard zeroIdx >= 0 else { continue }
+            let start = zeroIdx * chunkSize
+            guard start < stream.count else { continue }
+            let end = min(start + chunkSize, stream.count)
+            let cU16 = UInt16(oneBased)
+            var pkt = Data([UInt8(cU16 & 0xFF), UInt8((cU16 >> 8) & 0xFF)])
+            pkt.append(stream.subdata(in: start..<end))
+            peripheral.writeValue(pkt, for: uploadChar, type: .withoutResponse)
+        }
+    }
+
+    private func scheduleUploadTimeout(delay: TimeInterval) {
+        uploadAckTimeoutWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.uploadWaitingAck || self.uploadSendingChunked {
+                self.onLog?(.warn, "[0055 上传] 等待手表 ACK 超时，已取消本次刷入")
+                self.cancelWatchfaceUpload(status: "传输超时，请靠近手表重试")
+            }
+        }
+        uploadAckTimeoutWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func advanceCompletedUploadPart() {
+        uploadAckTimeoutWorkItem?.cancel()
+        uploadAckTimeoutWorkItem = nil
+        uploadWaitingAck = false
+        uploadSendingChunked = false
+        uploadCurrentStream = nil
+        uploadSentParts += 1
+
+        let ratio = min(0.98, Double(uploadSentParts) / Double(max(1, uploadTotalParts)))
+        watchfaceUploadProgress = ratio
+        watchfaceUploadStatus = "正在写入表盘 \(uploadSentParts)/\(uploadTotalParts) (\(Int((ratio * 100).rounded()))%)"
+
+        if uploadPartsQueue.isEmpty {
+            let installedID = pendingUploadWatchfaceID
+            let installedName = pendingUploadWatchfaceName ?? "新表盘"
+            watchfaceUploadProgress = 1.0
+            watchfaceUploadStatus = "写入完成，手表正在校验安装「\(installedName)」…"
+            onLog?(.rx, "[0055 上传] 全部 \(uploadTotalParts) 块发送确认完成，激活表盘 \(installedID ?? "-")")
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                guard let self else { return }
+                if let wfID = installedID, !wfID.isEmpty {
+                    self.sendCommand(XiaomiWearProtocol.buildSetWatchFaceByID(wfID, displayName: installedName))
+                }
+                self.sendCommand(XiaomiWearProtocol.buildWatchfaceListQuery())
+                self.cancelWatchfaceUpload(status: "已刷入并启用「\(installedName)」")
+            }
+        } else {
+            drainUploadQueue()
+        }
+    }
+
+    private func handleUploadChannelNotification(_ data: Data) {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 4 else { return }
+        let chunkId = UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
+        guard chunkId == 0 else { return }
+
+        switch bytes[2] {
+        case 0x03:
+            if bytes[3] == 0 {
+                advanceCompletedUploadPart()
+            } else {
+                onLog?(.warn, "[0055 上传] 收到单块 NACK (code=\(bytes[3]))")
+                cancelWatchfaceUpload(status: "手表拒绝写入分块 (code=\(bytes[3]))")
+            }
+        case 0x01:
+            switch bytes[3] {
+            case 0x01:
+                sendUploadChunks(indices: nil)
+            case 0x00:
+                advanceCompletedUploadPart()
+            case 0x05:
+                var missing: [Int] = []
+                var pos = 4
+                while pos + 1 < bytes.count {
+                    missing.append(Int(UInt16(bytes[pos]) | (UInt16(bytes[pos + 1]) << 8)))
+                    pos += 2
+                }
+                if !missing.isEmpty {
+                    sendUploadChunks(indices: missing)
+                }
+            default:
+                onLog?(.warn, "[0055 上传] 分片通道 NACK (subtype=\(bytes[3]))")
+                cancelWatchfaceUpload(status: "手表分片校验未通过 (code=\(bytes[3]))")
+            }
+        default:
+            break
+        }
+    }
+
     // MARK: - Decrypted Command Processing & Auto Full Init
 
     private func handleDecryptedWatchCommand(_ plainData: Data) {
@@ -725,7 +988,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
             connectionPhase = .authenticated
             onLog?(.rx, "[AUTH] miwear-auth 双向加密认证成功 (status=\(status ?? 1))！正在初始化通知/表盘/电量…")
 
-            // 1) 先下发轻量级系统查询、解锁通知亮屏（含放行通用通知与高德导航类别）及真表表盘列表请求 (4,0)
+            // 1) 先下发轻量级系统查询、解锁通知亮屏（含放行通用通知与高德导航类别）、真表表盘列表 (4,0)、真表闹钟 (17,0) 与勿扰状态 (2,22)
             let initSuite: [K65CommandFrame] = [
                 XiaomiWearProtocol.buildDeviceInfoQuery(),
                 XiaomiWearProtocol.buildBatteryQuery(),
@@ -735,6 +998,8 @@ final class WatchBLEManager: NSObject, ObservableObject {
                 XiaomiWearProtocol.buildEnableWatchAppType(0, label: "通用通知"),
                 XiaomiWearProtocol.buildEnableWatchAppType(19, label: "高德骑行导航"),
                 XiaomiWearProtocol.buildWatchfaceListQuery(),
+                XiaomiWearProtocol.buildAlarmsQuery(),
+                XiaomiWearProtocol.buildQuietModeQuery(),
                 XiaomiWearProtocol.buildCurrentTimeSync()
             ]
             pendingFrames.append(contentsOf: initSuite)
@@ -792,6 +1057,66 @@ final class WatchBLEManager: NSObject, ObservableObject {
 
         case .watchfaceSetAck(let ack):
             onLog?(.rx, "[表盘 4,1] 切换真表表盘成功 (ack=\(ack))")
+            onParsedEvent?(event)
+
+        case .watchfaceDeleteAck(let ack):
+            onLog?(.rx, "[表盘 4,2] 删除用户表盘响应 (ack=\(ack))，刷新表盘列表")
+            sendCommand(XiaomiWearProtocol.buildWatchfaceListQuery())
+            onParsedEvent?(event)
+
+        case .watchfacePrepareResponse(let st, _):
+            onLog?(.rx, "[表盘 4,4] 安装准备回报 status=\(st)")
+            if st == 0, let data = pendingUploadData {
+                let md5 = XiaomiWearProtocol.md5Digest(data)
+                watchfaceUploadStatus = "手表已就绪，正在协商 0055 数据通道…"
+                sendCommand(XiaomiWearProtocol.buildDataUploadStart(type: 16, md5: md5, size: data.count))
+            } else if pendingUploadData != nil {
+                let reason: String = {
+                    switch st {
+                    case 2: return "该表盘已安装（重复 ID）"
+                    case 3: return "手表存储空间不足，请先删除一个用户表盘"
+                    case 4: return "手表电量过低，充电后再试"
+                    case 7: return "表盘数量已达上限，请先删除一个用户表盘"
+                    default: return "手表拒绝安装 (code=\(st))"
+                    }
+                }()
+                cancelWatchfaceUpload(status: reason)
+            }
+            onParsedEvent?(event)
+
+        case .dataUploadAck(let errno, let resumePos, let chunkSize):
+            onLog?(.rx, "[上传 22,0] errno=\(errno) resume=\(resumePos) chunkSize=\(chunkSize)")
+            if errno == 0 && pendingUploadData != nil {
+                beginMassUploadParts(resumePosition: resumePos, chunkSize: chunkSize)
+            } else if pendingUploadData != nil {
+                cancelWatchfaceUpload(status: "0055 通道握手被拒 (errno=\(errno))")
+            }
+            onParsedEvent?(event)
+
+        case .watchfaceInstallResult(let id, let code):
+            onLog?(.rx, "[表盘 4,5] 安装最终结果 id=\(id) code=\(code)")
+            if code == 2 || code == 3 {
+                if !id.isEmpty {
+                    sendCommand(XiaomiWearProtocol.buildSetWatchFaceByID(id))
+                }
+                sendCommand(XiaomiWearProtocol.buildWatchfaceListQuery())
+                cancelWatchfaceUpload(status: "表盘安装成功并已激活")
+            } else {
+                cancelWatchfaceUpload(status: "手表固件校验未通过 (code=\(code)，请确认是 Redmi Watch 2 专用 .bin)")
+            }
+            onParsedEvent?(event)
+
+        case .quietModeStatus(let enabled, let mode, let status):
+            onLog?(.rx, "[勿扰 2,22/23] enabled=\(enabled) mode=\(mode) status=\(status.map(String.init) ?? "-")")
+            onParsedEvent?(event)
+
+        case .alarmList(let list):
+            onLog?(.rx, "[闹钟 17,0] 读取到 \(list.count) 个真表闹钟")
+            onParsedEvent?(event)
+
+        case .alarmActionAck(let sub, let ackId, let status):
+            onLog?(.rx, "[闹钟 17,\(sub)] 写入响应 ackId=\(ackId.map(String.init) ?? "-") status=\(status.map(String.init) ?? "-")，回读真表列表")
+            sendCommand(XiaomiWearProtocol.buildAlarmsQuery())
             onParsedEvent?(event)
 
         case .realTimeStats(let steps, let calories, let heartRate, let standingHours, _):
@@ -859,6 +1184,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
         rxMissingRetryCount = 0
         actExpectedChunks = 0
         actReceivedCount = 0
+        cancelWatchfaceUpload(status: nil)
     }
 
     private func upsertDiscovered(_ entry: DiscoveredWatch) {
@@ -1217,6 +1543,8 @@ extension WatchBLEManager: CBPeripheralDelegate {
                     self.handleRxChannelNotification(value, on: peripheral)
                 case K65UUID.miWearActivitySIG:
                     self.handleActivityChannelNotification(value, on: peripheral)
+                case K65UUID.miWearUploadSIG:
+                    self.handleUploadChannelNotification(value)
                 default:
                     self.onLog?(.rx, "[\(svcShort)/\(charShort)] RAW(\(value.count)B): \(value.hexString)")
                 }

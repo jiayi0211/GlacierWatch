@@ -100,13 +100,16 @@ final class HealthKitManager: ObservableObject {
         try await ensureAuthorized()
         guard let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return 0 }
 
+        let syncVer = Int(Date().timeIntervalSince1970)
         var samples: [HKCategorySample] = []
         for seg in night.segments where seg.end > seg.start {
-            let syncID = "glacierwatch.sleep.\(Int(seg.start.timeIntervalSince1970)).\(seg.stage.rawValue)"
+            // 按分钟取整稳定 SyncIdentifier，并用单调递增 SyncVersion 实现覆盖更新绝不重复写入
+            let startMin = Int(seg.start.timeIntervalSince1970 / 60)
+            let syncID = "glacierwatch.sleep.\(startMin).\(seg.stage.rawValue)"
             let meta: [String: Any] = [
                 HKMetadataKeyExternalUUID: syncID,
                 HKMetadataKeySyncIdentifier: syncID,
-                HKMetadataKeySyncVersion: 1
+                HKMetadataKeySyncVersion: syncVer
             ]
             samples.append(HKCategorySample(
                 type: sleepType,
@@ -119,7 +122,7 @@ final class HealthKitManager: ObservableObject {
         try await saveObjects(samples)
         await MainActor.run {
             self.lastCommittedAt = Date()
-            self.statusText = "已写入 \(samples.count) 段睡眠分期"
+            self.statusText = "已更新 \(samples.count) 段睡眠分期（去重覆盖）"
         }
         return samples.count
     }
@@ -128,13 +131,13 @@ final class HealthKitManager: ObservableObject {
     func saveMindfulSession(start: Date, end: Date) async throws {
         try await ensureAuthorized()
         guard end > start, let mindfulType = HKObjectType.categoryType(forIdentifier: .mindfulSession) else { return }
-        let syncID = "glacierwatch.mindful.\(Int(start.timeIntervalSince1970))"
+        let syncID = "glacierwatch.mindful.\(Int(start.timeIntervalSince1970 / 60))"
         let sample = HKCategorySample(
             type: mindfulType,
             value: HKCategoryValue.notApplicable.rawValue,
             start: start,
             end: end,
-            metadata: [HKMetadataKeySyncIdentifier: syncID, HKMetadataKeySyncVersion: 1]
+            metadata: [HKMetadataKeySyncIdentifier: syncID, HKMetadataKeySyncVersion: Int(Date().timeIntervalSince1970)]
         )
         try await saveObjects([sample])
         await MainActor.run {
@@ -143,8 +146,49 @@ final class HealthKitManager: ObservableObject {
         }
     }
 
-    /// 一键写入全量体能数据：睡眠四分期 + 心率 + 静息心率 + 睡眠呼吸频率 + 血氧 + HRV(SDNN) + VO2max + 步数/热量/运动
-    func saveFullDailyBundle(night: SleepNightSummary, snapshot: DailyHealthSnapshot) async throws -> String {
+    /// 自动清理本 App 历史版本误写入的重复体能训练记录（仅限 GlacierWatch 自身写入源，绝不触碰其他 App 数据）
+    @discardableResult
+    func cleanupDuplicateGlacierWorkouts() async -> Int {
+        guard isHealthDataAvailable else { return 0 }
+        let workoutType = HKObjectType.workoutType()
+        let sourcePred = HKQuery.predicateForObjects(from: HKSource.default())
+        let existing: [HKWorkout] = await withCheckedContinuation { cont in
+            let q = HKSampleQuery(sampleType: workoutType, predicate: sourcePred, limit: 200, sortDescriptors: [
+                NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: false)
+            ]) { _, samples, _ in
+                cont.resume(returning: (samples as? [HKWorkout]) ?? [])
+            }
+            store.execute(q)
+        }
+        guard !existing.isEmpty else { return 0 }
+
+        var toDelete: [HKWorkout] = []
+        var seenDayBuckets: Set<String> = []
+        for w in existing {
+            let durMin = Int((w.duration / 60.0).rounded())
+            let kcal = Int((w.totalEnergyBurned?.doubleValue(for: .kilocalorie()) ?? 0).rounded())
+            let distM = Int((w.totalDistance?.doubleValue(for: .meter()) ?? 0).rounded())
+            // 识别旧版演示样例重复写入的 38分钟 / 168千卡 / 3.4公里 步行记录，或同一天相同参数的重复副本
+            let isLegacyDemoWalk = (w.workoutActivityType == .walking && durMin == 38 && abs(kcal - 168) <= 2 && abs(distM - 3400) <= 50)
+            let dayBucket = "\(Int(Calendar.current.startOfDay(for: w.startDate).timeIntervalSince1970))_\(w.workoutActivityType.rawValue)_\(durMin)_\(kcal)"
+            if isLegacyDemoWalk || seenDayBuckets.contains(dayBucket) {
+                toDelete.append(w)
+            } else {
+                seenDayBuckets.insert(dayBucket)
+            }
+        }
+        guard !toDelete.isEmpty else { return 0 }
+        return await withCheckedContinuation { cont in
+            store.delete(toDelete) { success, _ in
+                cont.resume(returning: success ? toDelete.count : 0)
+            }
+        }
+    }
+
+    /// 一键写入全量体能数据（严格按天去重覆盖更新 + 自动清理重复体能记录，绝不重复导入！）
+    func saveFullDailyBundle(night: SleepNightSummary, snapshot: DailyHealthSnapshot, isLiveWatchData: Bool = false) async throws -> String {
+        try await ensureAuthorized()
+        let cleaned = await cleanupDuplicateGlacierWorkouts()
         let sleepCount = try await saveSleepNight(night)
 
         var quantitySamples: [HKQuantitySample] = []
@@ -152,16 +196,17 @@ final class HealthKitManager: ObservableObject {
         let tenMinAgo = Calendar.current.date(byAdding: .minute, value: -10, to: now) ?? now
         let dayStart = Calendar.current.startOfDay(for: now)
         let dayKey = Int(dayStart.timeIntervalSince1970)
+        let syncVer = Int(now.timeIntervalSince1970)
         let bpmUnit = HKUnit.count().unitDivided(by: .minute())
 
         if let hrType = HKObjectType.quantityType(forIdentifier: .heartRate) {
-            let sid = "glacierwatch.hr.\(Int(now.timeIntervalSince1970 / 300))"
+            let sid = "glacierwatch.hr.\(dayKey).latest"
             quantitySamples.append(HKQuantitySample(
                 type: hrType,
                 quantity: HKQuantity(unit: bpmUnit, doubleValue: Double(snapshot.currentHeartRate)),
                 start: tenMinAgo,
                 end: now,
-                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: 1]
+                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
             ))
         }
 
@@ -172,7 +217,7 @@ final class HealthKitManager: ObservableObject {
                 quantity: HKQuantity(unit: bpmUnit, doubleValue: Double(snapshot.restingHeartRate)),
                 start: dayStart,
                 end: now,
-                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: 1]
+                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
             ))
         }
 
@@ -183,19 +228,19 @@ final class HealthKitManager: ObservableObject {
                 quantity: HKQuantity(unit: bpmUnit, doubleValue: night.averageRespRate),
                 start: night.bedTime,
                 end: night.wakeTime,
-                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: 1]
+                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
             ))
         }
 
         if let spo2Type = HKObjectType.quantityType(forIdentifier: .oxygenSaturation) {
             let fraction = min(1.0, max(0.0, Double(snapshot.latestSpO2) / 100.0))
-            let sid = "glacierwatch.spo2.\(Int(now.timeIntervalSince1970 / 600))"
+            let sid = "glacierwatch.spo2.\(dayKey).latest"
             quantitySamples.append(HKQuantitySample(
                 type: spo2Type,
                 quantity: HKQuantity(unit: .percent(), doubleValue: fraction),
                 start: tenMinAgo,
                 end: now,
-                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: 1]
+                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
             ))
         }
 
@@ -206,7 +251,7 @@ final class HealthKitManager: ObservableObject {
                 quantity: HKQuantity(unit: HKUnit.secondUnit(with: .milli), doubleValue: snapshot.stress.hrvSDNNMs),
                 start: night.bedTime,
                 end: night.wakeTime,
-                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: 1]
+                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
             ))
         }
 
@@ -219,38 +264,40 @@ final class HealthKitManager: ObservableObject {
                 quantity: HKQuantity(unit: vo2Unit, doubleValue: snapshot.vo2Max),
                 start: tenMinAgo,
                 end: now,
-                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: 1]
+                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
             ))
         }
 
-        if let stepType = HKObjectType.quantityType(forIdentifier: .stepCount) {
+        // 仅在有真实手表步数/热量时按天覆盖写入，避免重复叠加
+        if isLiveWatchData && snapshot.todaySteps > 0, let stepType = HKObjectType.quantityType(forIdentifier: .stepCount) {
             let sid = "glacierwatch.steps.\(dayKey)"
             quantitySamples.append(HKQuantitySample(
                 type: stepType,
                 quantity: HKQuantity(unit: .count(), doubleValue: Double(snapshot.todaySteps)),
                 start: dayStart,
                 end: now,
-                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: 1]
+                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
             ))
         }
 
-        if let energyType = HKObjectType.quantityType(forIdentifier: .activeEnergyBurned) {
+        if isLiveWatchData && snapshot.activeCalories > 0, let energyType = HKObjectType.quantityType(forIdentifier: .activeEnergyBurned) {
             let sid = "glacierwatch.kcal.\(dayKey)"
             quantitySamples.append(HKQuantitySample(
                 type: energyType,
                 quantity: HKQuantity(unit: .kilocalorie(), doubleValue: Double(snapshot.activeCalories)),
                 start: dayStart,
                 end: now,
-                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: 1]
+                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
             ))
         }
 
         if !quantitySamples.isEmpty {
             try await saveObjects(quantitySamples)
         }
-        try await saveWorkout(snapshot.latestWorkout)
+        // 注意：不再写入本地演示样例 `latestWorkout`（避免反复重复导入 38分钟/168千卡 虚拟步行记录！）
 
-        let summary = "已写入 \(sleepCount) 段睡眠 + 心率/呼吸/血氧/HRV/VO2max"
+        let cleanNote = cleaned > 0 ? "（已自动清理 \(cleaned) 条重复体能记录）" : ""
+        let summary = "已去重同步 \(sleepCount) 段睡眠 + 实时体征\(cleanNote)"
         await MainActor.run {
             self.lastCommittedAt = Date()
             self.statusText = summary

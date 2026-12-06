@@ -149,10 +149,12 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
 
     @Published var previewDestination: TransitSearchPlace?
     @Published var previewSteps: [NavigationStepItem] = []
+    @Published var previewRoutePoints: [NavGeoPoint] = []
     @Published var previewTotalDistance: Double = 0
     @Published var previewExpectedTime: TimeInterval = 0
     @Published var isCalculatingRoute: Bool = false
     @Published var routeError: String?
+    @Published var currentLocation: CLLocation?
 
     @Published var activeNav: ActiveTurnNavigation?
 
@@ -238,6 +240,7 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
                 }
                 let built = Self.buildStepItems(from: route, destinationName: place.name)
                 self.previewSteps = built
+                self.previewRoutePoints = Self.extractPoints(from: route.polyline)
                 self.previewTotalDistance = route.distance
                 self.previewExpectedTime = route.expectedTravelTime
             }
@@ -277,6 +280,7 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
                 let built = Self.buildStepItems(from: route, destinationName: place.name)
                 self.previewDestination = place
                 self.previewSteps = built
+                self.previewRoutePoints = Self.extractPoints(from: route.polyline)
                 self.previewTotalDistance = route.distance
                 self.previewExpectedTime = route.expectedTravelTime
                 self.beginActiveSession(
@@ -351,16 +355,23 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
         onNavEvent?("已结束转向导航，已清除手表导航卡片并关闭后台 GPS")
     }
 
-    /// 模拟转向测试：通过加密 BLE 直推手表亮屏强震显示（手机零弹窗打扰）
+    private static let etaFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    /// 模拟转向测试：通过加密 BLE 直推手表亮屏强震显示（手机零弹窗打扰，极简高可读文案）
     @discardableResult
     func sendDemoTurnToWatch() -> Bool {
+        let eta = Self.etaFormatter.string(from: Date().addingTimeInterval(480))
         let samples: [(TurnDirection, String, String)] = [
-            (.straight, "直行 280米", "沿建国门外大街直行 · 下一步右转"),
-            (.right, "80米后右转", "准备右转进入东三环中路 · 剩余 1.2km"),
-            (.right, "前方立即右转！", "立即右转进入东三环中路"),
-            (.left, "50米后左转", "准备左转进入光华路 · 剩余 420m"),
-            (.uTurn, "前方 40米 掉头", "请注意对向来车安全掉头"),
-            (.arrive, "已到达目的地", "骑行导航完成，祝出行愉快")
+            (.left, "225米 左转", "进入 云桂桥 · \(eta)到达"),
+            (.right, "200米 右转", "进入 幸福路 · 8分钟 2.3公里"),
+            (.right, "前方立即右转", "右转进入 幸福路 · 剩余 1.8公里"),
+            (.straight, "直行 350米", "沿建国门外大街 · 剩余 1.1公里"),
+            (.uTurn, "40米 掉头", "注意安全掉头 · \(eta)到达"),
+            (.arrive, "已到达目的地", "导航结束 · 祝出行愉快")
         ]
         let item = samples[demoStepCursor % samples.count]
         demoStepCursor += 1
@@ -373,6 +384,7 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
 
     private func processLocationUpdate(_ loc: CLLocation) {
         lastLocation = loc
+        currentLocation = loc
         guard var nav = activeNav, !nav.steps.isEmpty else { return }
 
         let distToDest = loc.distance(from: nav.destinationPoint.location)
@@ -537,16 +549,20 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
 
     static func formatHeadline(direction: TurnDirection, distanceMeters: Double, immediate: Bool) -> String {
         if direction == .arrive {
-            return immediate ? "即将到达目的地" : "\(formatMeters(distanceMeters))后到达"
+            return immediate ? "即将到达目的地" : "\(formatMeters(distanceMeters)) 到达"
         }
         if immediate {
             return "前方立即\(direction.actionWord)"
         }
-        return "\(formatMeters(distanceMeters))后\(direction.actionWord)"
+        return "\(formatMeters(distanceMeters)) \(direction.actionWord)"
     }
 
-    static func formatDetail(instruction: String, remainingMeters: Double) -> String {
-        "\(instruction) · 总剩余 \(formatMeters(remainingMeters))"
+    static func formatDetail(instruction: String, remainingMeters: Double, etaSeconds: TimeInterval? = nil) -> String {
+        if let etaSeconds, etaSeconds > 0 {
+            let etaStr = etaFormatter.string(from: Date().addingTimeInterval(etaSeconds))
+            return "\(instruction) · \(etaStr)到达 (\(formatMeters(remainingMeters)))"
+        }
+        return "\(instruction) · 剩余 \(formatMeters(remainingMeters))"
     }
 }
 

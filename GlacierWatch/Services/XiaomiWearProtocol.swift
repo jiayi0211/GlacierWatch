@@ -1,5 +1,6 @@
 import Foundation
 import CoreBluetooth
+import CryptoKit
 
 /// Redmi Watch 2 (`midr.watch.k65`, 固件 v1.2.253) `XiaomiBleProtocolV1` + 官方 `wear_*.proto` 字节级协议层
 /// 严格对齐真机 C `nanopb` 固件 `required` 字段与外层字段号：
@@ -54,6 +55,7 @@ enum WearCommandType: UInt32 {
     case calendar     = 12  // Command.calendar = f14
     case schedule     = 17  // Command.clock = f19
     case music        = 18  // Command.media = f20
+    case dataUpload   = 22  // Command.dataUpload / mass = f24
 
     var payloadFieldNumber: UInt32 {
         switch self {
@@ -66,6 +68,7 @@ enum WearCommandType: UInt32 {
         case .calendar:     return 14
         case .schedule:     return 19
         case .music:        return 20
+        case .dataUpload:   return 24
         }
     }
 }
@@ -86,6 +89,13 @@ enum XiaomiParsedEvent: Equatable {
     case deviceStateChanged(chargingState: Int?, wearingState: Int?, sleepState: Int?)
     case watchfaceList([InstalledWatchfaceItem])
     case watchfaceSetAck(ack: Int)
+    case watchfaceDeleteAck(ack: Int)
+    case watchfacePrepareResponse(status: Int, expectedSliceLength: Int?)
+    case watchfaceInstallResult(id: String, code: Int)
+    case dataUploadAck(errno: Int, resumePosition: Int, chunkSize: Int)
+    case quietModeStatus(enabled: Bool, mode: Int, status: Int?)
+    case alarmList([WatchAlarm])
+    case alarmActionAck(subtype: Int, ackId: Int?, status: Int?)
     case realTimeStats(steps: Int?, calories: Int?, heartRate: Int?, standingHours: Int?, distanceMeters: Int?)
     case findPhoneRequest(start: Bool)
     case callControlFromWatch(subtype: Int)
@@ -329,16 +339,53 @@ enum XiaomiWearProtocol {
         )
     }
 
-    /// 勿扰模式 (`2, 23`: `timing_setting(f11) = { timing_mode(f1) = 0 全天开启 / 2 关闭 }`)
+    /// 读取手表当前勿扰模式真实状态 (`2, 22`: `System.GET_QUIET_MODE`, 含 `f4={}` 空载体)
+    static func buildQuietModeQuery() -> K65CommandFrame {
+        let payload = wrapCommand(type: .system, subtype: 22) { _ in }
+        return K65CommandFrame(
+            summary: "读取手表勿扰状态 (2,22)",
+            firmwareSymbol: "System.GET_QUIET_MODE",
+            payload: payload
+        )
+    }
+
+    /// 勿扰模式 (`2, 23`: `timing_setting(f11)` 补全 `timing_mode + start_time + end_time + repeat_days + timestamp`)
     static func buildQuietMode(enabled: Bool) -> K65CommandFrame {
+        let nowSec = UInt32(max(0, Int(Date().timeIntervalSince1970)))
         let payload = wrapCommand(type: .system, subtype: 23) { sys in
             sys.writeMessage(field: 11) { dnd in
-                dnd.writeUInt32(field: 1, value: enabled ? 0 : 2)
+                dnd.writeUInt32(field: 1, value: enabled ? 0 : 2) // 0=ALL_DAY_ON, 2=ALL_DAY_OFF
+                dnd.writeMessage(field: 2) { start in
+                    start.writeUInt32(field: 1, value: 22)
+                    start.writeUInt32(field: 2, value: 0)
+                }
+                dnd.writeMessage(field: 3) { end in
+                    end.writeUInt32(field: 1, value: 7)
+                    end.writeUInt32(field: 2, value: 0)
+                }
+                dnd.writeUInt32(field: 4, value: 0x7F)
+                dnd.writeUInt32(field: 5, value: nowSec)
             }
         }
         return K65CommandFrame(
-            summary: "手表勿扰模式 -> \(enabled ? "开启(0)" : "关闭(2)") (2,23)",
+            summary: "手表勿扰模式 -> \(enabled ? "全天开启(0)" : "关闭(2)") (2,23)",
             firmwareSymbol: "System.SET_QUIET_MODE",
+            payload: payload
+        )
+    }
+
+    /// 勿扰手机同步开关 (`2, 15`: `SystemSetting.dnd_mode(f2)`)
+    static func buildDNDSyncWithPhone(_ enabled: Bool) -> K65CommandFrame {
+        let payload = wrapCommand(type: .system, subtype: 15) { sys in
+            sys.writeMessage(field: 35) { setting in
+                setting.writeMessage(field: 2) { dndSync in
+                    dndSync.writeBool(field: 1, value: enabled)
+                }
+            }
+        }
+        return K65CommandFrame(
+            summary: "同步勿扰状态开关 -> \(enabled ? "开启" : "关闭") (2,15)",
+            firmwareSymbol: "System.SET_DND_SYNC",
             payload: payload
         )
     }
@@ -435,6 +482,114 @@ enum XiaomiWearProtocol {
 
     static func buildSetWatchFace(_ style: WatchFaceStyle) -> K65CommandFrame {
         buildSetWatchFaceByID(style.firmwareWatchfaceID, displayName: style.displayName)
+    }
+
+    /// 删除用户已安装的第三方表盘 (`4, 2`: `f6 = { id(f2) = watchfaceID }`)
+    static func buildWatchfaceDelete(_ watchfaceID: String, displayName: String? = nil) -> K65CommandFrame {
+        let payload = wrapCommand(type: .watchface, subtype: 2) { wf in
+            wf.writeString(field: 2, value: watchfaceID)
+        }
+        let label = displayName ?? watchfaceID
+        return K65CommandFrame(
+            summary: "删除用户表盘 -> \(label) [id=\(watchfaceID)] (4,2)",
+            firmwareSymbol: "WatchFace.REMOVE_WATCH_FACE",
+            payload: payload
+        )
+    }
+
+    /// 发起自定义 `.bin` 表盘安装准备 (`4, 4`: `f6.f6 = PrepareInfo { id, size, version_code=65536 }`)
+    static func buildWatchfaceInstallPrepare(id: String, size: Int) -> K65CommandFrame {
+        let payload = wrapCommand(type: .watchface, subtype: 4) { wf in
+            wf.writeMessage(field: 6) { info in
+                info.writeString(field: 1, value: id)
+                info.writeUInt32(field: 2, value: UInt32(max(0, size)))
+                info.writeVarint(field: 3, value: 65536)
+            }
+        }
+        return K65CommandFrame(
+            summary: "准备刷入自定义表盘 [id=\(id), \(size)B] (4,4)",
+            firmwareSymbol: "WatchFace.PREPARE_INSTALL_WATCH_FACE",
+            payload: payload
+        )
+    }
+
+    /// 发起大文件上传通道握手 (`22, 0`: `DataUpload.dataUploadRequest(f1)`, `type = 16` 为表盘)
+    static func buildDataUploadStart(type: UInt8 = 16, md5: Data, size: Int) -> K65CommandFrame {
+        let payload = wrapCommand(type: .dataUpload, subtype: 0) { du in
+            du.writeMessage(field: 1) { req in
+                req.writeUInt32(field: 1, value: UInt32(type))
+                req.writeBytes(field: 2, value: md5)
+                req.writeUInt32(field: 3, value: UInt32(max(0, size)))
+            }
+        }
+        return K65CommandFrame(
+            summary: "启动 0055 表盘数据上传 (22,0 · \(size)B)",
+            firmwareSymbol: "DataUpload.CMD_UPLOAD_START",
+            payload: payload
+        )
+    }
+
+    /// 解析小米/红米 `.bin` 表盘文件头（对齐 Gadgetbridge `XiaomiFWHelper.parseAsWatchface`）
+    static func parseWatchfaceBinary(_ data: Data, fallbackName: String) -> (id: String, name: String)? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 0x80 else { return nil }
+        guard bytes[0] == 0x5A && bytes[1] == 0xA5 else { return nil }
+
+        func readCString(at offset: Int, maxLen: Int) -> String {
+            guard offset < bytes.count else { return "" }
+            var slice: [UInt8] = []
+            let limit = min(bytes.count, offset + maxLen)
+            for i in offset..<limit {
+                let b = bytes[i]
+                if b == 0 { break }
+                slice.append(b)
+            }
+            return String(bytes: slice, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+
+        var id = readCString(at: 0x28, maxLen: 32)
+        if id.isEmpty || id.range(of: #"^\d{5,16}$"#, options: .regularExpression) == nil {
+            // 兜底在文件头前 160 字节内提取 7-12 位纯数字表盘 ID
+            let headASCII = bytes.prefix(160).map { ($0 >= 0x30 && $0 <= 0x39) ? Character(UnicodeScalar($0)) : " " }
+            let joined = String(headASCII)
+            let digits = joined.split(separator: " ").map(String.init).first(where: { $0.count >= 7 && $0.count <= 12 })
+            if let digits {
+                id = digits
+            } else {
+                // 使用稳定哈希生成 9 位用户表盘 ID
+                let hashVal = 650000000 + (abs(data.hashValue) % 99_999_999)
+                id = "\(hashVal)"
+            }
+        }
+
+        var name = ""
+        if bytes.count >= 0x6C && !(bytes[0x68] == 0xFF && bytes[0x69] == 0xFF && bytes[0x6A] == 0xFF && bytes[0x6B] == 0xFF) {
+            name = readCString(at: 0x68, maxLen: 40)
+        }
+        if name.isEmpty {
+            name = fallbackName.replacingOccurrences(of: ".bin", with: "", options: .caseInsensitive)
+        }
+        return (id: id, name: name)
+    }
+
+    static func md5Digest(_ data: Data) -> Data {
+        Data(Insecure.MD5.hash(data: data))
+    }
+
+    /// 标准 IEEE 802.3 / zlib CRC-32（`XiaomiDataUploadService` 文件尾部校验用）
+    static func crc32(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >>= 1
+                }
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
     }
 
     // MARK: - 4. Notification (`type = 7, field 9 = Notification`, `wear_notification.proto`)
@@ -920,33 +1075,62 @@ enum XiaomiWearProtocol {
 
     // MARK: - 8. Alarms (`type = 17, field 19 = Schedule/Clock`, `wear_clock.proto`)
 
+    /// 读取手表全部真实闹钟 (`17, 0`，带空 `f19={}` 确保 C `nanopb` `which_payload == 19`)
+    static func buildAlarmsQuery() -> K65CommandFrame {
+        let payload = wrapCommand(type: .schedule, subtype: 0) { _ in }
+        return K65CommandFrame(
+            summary: "读取真表闹钟列表 (17,0)",
+            firmwareSymbol: "Clock.GET_CLOCK",
+            payload: payload
+        )
+    }
+
+    private static func writeAlarmDetails(into details: inout ProtobufWriter, alarm: WatchAlarm) {
+        let repeatMode: UInt32 = {
+            if alarm.repeatMask == 0 { return 0 }      // ONCE
+            if alarm.repeatMask == 0x7F { return 1 }   // DAILY
+            return 5                                   // WEEKLY
+        }()
+        details.writeMessage(field: 2) { hm in
+            hm.writeUInt32(field: 1, value: UInt32(alarm.hour))
+            hm.writeUInt32(field: 2, value: UInt32(alarm.minute))
+        }
+        details.writeUInt32(field: 3, value: repeatMode)
+        if repeatMode == 5 {
+            details.writeUInt32(field: 4, value: UInt32(alarm.repeatMask))
+        }
+        details.writeBool(field: 5, value: alarm.isEnabled)
+        details.writeString(field: 6, value: alarm.label.isEmpty ? "闹钟" : alarm.label)
+        details.writeUInt32(field: 7, value: 2) // NORMAL
+    }
+
+    /// 新建真表闹钟 (`17, 1`: `Clock.ADD_CLOCK`, `f19.f2 = createAlarm`)
+    static func buildAlarmCreate(_ alarm: WatchAlarm) -> K65CommandFrame {
+        let payload = wrapCommand(type: .schedule, subtype: 1) { sched in
+            sched.writeMessage(field: 2) { details in
+                writeAlarmDetails(into: &details, alarm: alarm)
+            }
+        }
+        return K65CommandFrame(
+            summary: "新建手表闹钟 \(alarm.formattedTime) (17,1)",
+            firmwareSymbol: "Clock.ADD_CLOCK",
+            payload: payload
+        )
+    }
+
+    /// 修改已有真表闹钟 (`17, 2`: `Clock.UPDATE_CLOCK`, `f19.f3 = editAlarm`)
     static func buildAlarmUpdate(_ alarm: WatchAlarm) -> K65CommandFrame {
         let alarmID = UInt32(max(1, alarm.firmwareIndex))
-        let repeatMode: UInt32 = {
-            if alarm.repeatMask == 0 { return 0 }
-            if alarm.repeatMask == 0x7F { return 1 }
-            return 5
-        }()
-
-        // 注意：根据官方 wear_clock.proto 与 XiaomiScheduleService.java:72，编辑闹钟 subtype = 2 (`UPDATE_CLOCK = 2`)
         let payload = wrapCommand(type: .schedule, subtype: 2) { sched in
             sched.writeMessage(field: 3) { edit in
                 edit.writeUInt32(field: 1, value: alarmID)
                 edit.writeMessage(field: 2) { details in
-                    details.writeMessage(field: 2) { hm in
-                        hm.writeUInt32(field: 1, value: UInt32(alarm.hour))
-                        hm.writeUInt32(field: 2, value: UInt32(alarm.minute))
-                    }
-                    details.writeUInt32(field: 3, value: repeatMode)
-                    details.writeUInt32(field: 4, value: UInt32(alarm.repeatMask))
-                    details.writeBool(field: 5, value: alarm.isEnabled)
-                    details.writeString(field: 6, value: alarm.label)
-                    details.writeUInt32(field: 7, value: 2)
+                    writeAlarmDetails(into: &details, alarm: alarm)
                 }
             }
         }
         return K65CommandFrame(
-            summary: "同步闹钟 #\(alarmID) \(alarm.formattedTime) (17,2)",
+            summary: "更新手表闹钟 #\(alarmID) \(alarm.formattedTime) (17,2)",
             firmwareSymbol: "Clock.UPDATE_CLOCK",
             payload: payload
         )
@@ -960,8 +1144,8 @@ enum XiaomiWearProtocol {
             }
         }
         return K65CommandFrame(
-            summary: "删除闹钟 #\(alarmID) \(alarm.formattedTime) (17,4)",
-            firmwareSymbol: "Clock.DELETE_ALARM",
+            summary: "删除手表闹钟 #\(alarmID) \(alarm.formattedTime) (17,4)",
+            firmwareSymbol: "Clock.DELETE_CLOCK",
             payload: payload
         )
     }
@@ -1010,6 +1194,9 @@ enum XiaomiWearProtocol {
         case (2, 17):
             let findVal = fields.nested(4)?.int(5) ?? 0
             return .findPhoneRequest(start: findVal == 0)
+        case (2, 22), (2, 23):
+            let mode = fields.nested(4)?.nested(11)?.int(1) ?? (status == 0 ? 0 : 2)
+            return .quietModeStatus(enabled: mode == 0 || mode == 1 || mode == 3, mode: mode, status: status)
         case (2, 78):
             if let sys = fields.nested(4),
                let state = sys.nested(48) {
@@ -1061,6 +1248,75 @@ enum XiaomiWearProtocol {
         case (4, 1):
             let ack = fields.nested(6)?.int(4) ?? 1
             return .watchfaceSetAck(ack: ack)
+        case (4, 2):
+            let ack = fields.nested(6)?.int(4) ?? (status == 0 ? 1 : 0)
+            return .watchfaceDeleteAck(ack: ack)
+        case (4, 4):
+            if let wf = fields.nested(6) {
+                if let reply = wf.nested(9) {
+                    let st = reply.int(2) ?? (status ?? 255)
+                    return .watchfacePrepareResponse(status: st, expectedSliceLength: reply.int(4))
+                }
+                if let st = wf.int(5) {
+                    return .watchfacePrepareResponse(status: st, expectedSliceLength: nil)
+                }
+            }
+            return .watchfacePrepareResponse(status: status ?? 255, expectedSliceLength: nil)
+        case (4, 5):
+            let res = fields.nested(6)?.nested(7)
+            return .watchfaceInstallResult(id: res?.string(1) ?? "", code: res?.int(2) ?? 1)
+
+        // 17. Schedule / Alarms (`wear_clock.proto`)
+        case (17, 0):
+            if let sched = fields.nested(19), let alarmsMsg = sched.nested(1) {
+                let rawAlarms = alarmsMsg.allNested(1)
+                let parsed: [WatchAlarm] = rawAlarms.compactMap { entry in
+                    guard let id = entry.int(1), let details = entry.nested(2) else { return nil }
+                    let hm = details.nested(2)
+                    let hour = hm?.int(1) ?? 7
+                    let minute = hm?.int(2) ?? 0
+                    let repMode = details.int(3) ?? 1
+                    let repFlags = details.int(4) ?? 0
+                    let enabled = details.bool(5) ?? true
+                    let labelStr = details.string(6) ?? ""
+                    let mask: UInt8
+                    let fallbackLabel: String
+                    switch repMode {
+                    case 0:
+                        mask = 0
+                        fallbackLabel = "仅一次"
+                    case 1:
+                        mask = 0x7F
+                        fallbackLabel = "每天"
+                    default:
+                        mask = UInt8(max(0, min(127, repFlags)))
+                        fallbackLabel = mask == 0b0011111 ? "工作日" : "自定义"
+                    }
+                    return WatchAlarm(
+                        firmwareIndex: id,
+                        hour: hour,
+                        minute: minute,
+                        label: labelStr.isEmpty ? fallbackLabel : labelStr,
+                        isEnabled: enabled,
+                        repeatMask: mask
+                    )
+                }
+                return .alarmList(parsed)
+            }
+            return .alarmList([])
+        case (17, 1), (17, 2), (17, 4):
+            let ackId = fields.nested(19)?.int(4)
+            return .alarmActionAck(subtype: subtype, ackId: ackId, status: status)
+
+        // 22. Mass DataUpload (`wear_mass.proto`)
+        case (22, 0):
+            if let du = fields.nested(24), let ack = du.nested(2) {
+                let errno = ack.int(2) ?? (status ?? 255)
+                let resume = ack.int(4) ?? 0
+                let chunkSize = ack.int(5) ?? 2048
+                return .dataUploadAck(errno: errno, resumePosition: resume, chunkSize: max(256, chunkSize))
+            }
+            return .dataUploadAck(errno: status ?? 255, resumePosition: 0, chunkSize: 2048)
 
         // 7. Notification / Call Control / Icon Query
         case (7, 2), (7, 5):

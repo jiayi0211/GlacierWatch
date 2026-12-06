@@ -253,6 +253,34 @@ final class AppState: ObservableObject {
                 showToast("已在手表端停止寻表震动", icon: "checkmark.circle.fill")
             }
 
+        case .alarmList(let watchAlarms):
+            self.alarms = watchAlarms
+            appendLog(.rx, "已同步真表闹钟列表（共 \(watchAlarms.count) 个）")
+
+        case .alarmActionAck(let subtype, _, let status):
+            if let st = status, st != 0 {
+                showToast("手表闹钟写入返回错误 (code=\(st))", icon: "exclamationmark.triangle.fill")
+            } else if subtype == 1 {
+                showToast("新闹钟已写入 Redmi Watch 2", icon: "alarm.fill")
+            }
+
+        case .quietModeStatus(let enabled, _, let status):
+            if let st = status, st != 0 {
+                showToast("K65 固件不支持手机反控勿扰 (code=\(st))，请在手表下滑控制中心切换", icon: "moon.zzz")
+            } else {
+                settings.dndEnabled = enabled
+            }
+
+        case .watchfaceDeleteAck:
+            showToast("已从手表删除用户表盘", icon: "trash.fill")
+
+        case .watchfaceInstallResult(_, let code):
+            if code == 2 || code == 3 {
+                showToast("自定义表盘已刷入并启用！", icon: "applewatch.watchface")
+            } else {
+                showToast("表盘安装失败 (code=\(code))，请确认是 Redmi Watch 2 专用 .bin", icon: "exclamationmark.triangle.fill")
+            }
+
         default:
             break
         }
@@ -350,6 +378,8 @@ final class AppState: ObservableObject {
                 XiaomiWearProtocol.buildRealTimeStatsEnable(true),
                 XiaomiWearProtocol.buildActivityFetchToday(forceFull: true),
                 XiaomiWearProtocol.buildWatchfaceListQuery(),
+                XiaomiWearProtocol.buildAlarmsQuery(),
+                XiaomiWearProtocol.buildQuietModeQuery(),
                 XiaomiWearProtocol.buildCurrentTimeSync()
             ]
             ble.enqueueCommands(syncSuite)
@@ -398,6 +428,32 @@ final class AppState: ObservableObject {
         }
         ble.sendCommand(XiaomiWearProtocol.buildSetWatchFaceByID(item.id, displayName: item.displayTitle))
         showToast("已切换真表表盘：\(item.displayTitle)", icon: "applewatch")
+    }
+
+    func deleteInstalledWatchface(_ item: InstalledWatchfaceItem) {
+        guard item.canDelete && !item.isActive else {
+            showToast("无法删除系统内置或当前正在使用的表盘", icon: "exclamationmark.triangle.fill")
+            return
+        }
+        haptic(.medium)
+        ble.sendCommand(XiaomiWearProtocol.buildWatchfaceDelete(item.id, displayName: item.displayTitle))
+        showToast("正在从手表移除「\(item.displayTitle)」…", icon: "trash")
+    }
+
+    func installWatchfaceBinary(from url: URL) {
+        haptic(.medium)
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let data = try Data(contentsOf: url)
+            if let err = ble.startWatchfaceBinaryInstall(data: data, fallbackName: url.lastPathComponent) {
+                showToast(err, icon: "exclamationmark.triangle.fill")
+            } else {
+                showToast("开始通过 0055 通道刷入表盘（请保持屏幕常亮）", icon: "arrow.down.circle.fill")
+            }
+        } catch {
+            showToast("读取表盘文件失败：\(error.localizedDescription)", icon: "exclamationmark.triangle.fill")
+        }
     }
 
     func selectWatchFace(_ style: WatchFaceStyle) {
@@ -479,8 +535,13 @@ final class AppState: ObservableObject {
     func toggleDND() {
         haptic(.light)
         settings.dndEnabled.toggle()
-        ble.sendCommand(XiaomiWearProtocol.buildQuietMode(enabled: settings.dndEnabled))
-        showToast(settings.dndEnabled ? "手表勿扰已开启" : "手表勿扰已关闭", icon: "moon.fill")
+        let target = settings.dndEnabled
+        ble.enqueueCommands([
+            XiaomiWearProtocol.buildQuietMode(enabled: target),
+            XiaomiWearProtocol.buildDNDSyncWithPhone(target),
+            XiaomiWearProtocol.buildQuietModeQuery()
+        ])
+        showToast(target ? "已下发手表勿扰开启（正在回读确认）" : "已下发手表勿扰关闭（正在回读确认）", icon: "moon.fill")
     }
 
     func toggleWristRaise() {
@@ -690,28 +751,69 @@ final class AppState: ObservableObject {
         smsFilterRules.blockedKeywords.removeAll { $0 == word }
     }
 
-    // MARK: - Alarms & Weather
+    /// 短信规则实时测试：放行的验证码直接加密推表震动验证，拦截的广告保持静默不震手表
+    func testSMSRuleOnWatch(sample: String, verdict: SMSFilterVerdict) {
+        haptic(.medium)
+        switch verdict {
+        case .allow:
+            var frames: [K65CommandFrame] = [XiaomiWearProtocol.buildNavigationMotorPulse()]
+            frames.append(contentsOf: XiaomiWearProtocol.buildDismissWatchNavigationPair(id: 9603))
+            frames.append(contentsOf: XiaomiWearProtocol.buildDirectWatchNavigationPair(
+                id: 9603,
+                title: "短信放行验证",
+                body: sample,
+                appName: "短信验证码"
+            ))
+            ble.enqueueCommands(frames)
+            showToast("验证码命中白名单：已加密推表震动", icon: "checkmark.circle.fill")
+        case .blockJunk(let matched):
+            showToast("命中屏蔽词「\(matched.first ?? "营销")」：已静默拦截，手表不震动", icon: "hand.raised.slash.fill")
+        }
+    }
+
+    // MARK: - Alarms (Real Watch Bidirectional Sync: 17,0 / 17,1 / 17,2 / 17,4)
+
+    func refreshAlarmsFromWatch() {
+        haptic(.light)
+        ble.sendCommand(XiaomiWearProtocol.buildAlarmsQuery())
+        showToast("正在从手表读取真实闹钟…", icon: "alarm.fill")
+    }
 
     func toggleAlarm(_ alarm: WatchAlarm) {
         guard let idx = alarms.firstIndex(where: { $0.id == alarm.id }) else { return }
         haptic(.light)
         alarms[idx].isEnabled.toggle()
-        ble.sendCommand(XiaomiWearProtocol.buildAlarmUpdate(alarms[idx]))
-        showToast("闹钟 \(alarms[idx].formattedTime) \(alarms[idx].isEnabled ? "已开启" : "已关闭")", icon: "alarm.fill")
+        let updated = alarms[idx]
+        if updated.firmwareIndex > 0 {
+            ble.sendCommand(XiaomiWearProtocol.buildAlarmUpdate(updated))
+        } else {
+            ble.sendCommand(XiaomiWearProtocol.buildAlarmCreate(updated))
+        }
+        showToast("闹钟 \(updated.formattedTime) \(updated.isEnabled ? "已开启" : "已关闭")", icon: "alarm.fill")
     }
 
-    func addAlarm(hour: Int, minute: Int, label: String) {
+    func addAlarm(hour: Int, minute: Int, label: String, repeatMask: UInt8 = 0x7F) {
+        haptic(.medium)
         let nextIndex = (alarms.map(\.firmwareIndex).max() ?? 0) + 1
-        let item = WatchAlarm(firmwareIndex: nextIndex, hour: hour, minute: minute, label: label.isEmpty ? "每天" : label, isEnabled: true)
+        let item = WatchAlarm(
+            firmwareIndex: nextIndex,
+            hour: hour,
+            minute: minute,
+            label: label.isEmpty ? "每天" : label,
+            isEnabled: true,
+            repeatMask: repeatMask
+        )
         alarms.append(item)
-        ble.sendCommand(XiaomiWearProtocol.buildAlarmUpdate(item))
-        showToast("已添加并下发闹钟 \(item.formattedTime)", icon: "alarm.fill")
+        // 关键修复：新建闹钟必须发 Clock.ADD_CLOCK (17,1)，手表分配真实 ID 后自动 (17,0) 回读对齐！
+        ble.sendCommand(XiaomiWearProtocol.buildAlarmCreate(item))
+        showToast("正在向手表新建闹钟 \(item.formattedTime)…", icon: "alarm.fill")
     }
 
     func deleteAlarm(_ alarm: WatchAlarm) {
+        haptic(.light)
         alarms.removeAll { $0.id == alarm.id }
         ble.sendCommand(XiaomiWearProtocol.buildAlarmDelete(alarm))
-        showToast("已移除闹钟 \(alarm.formattedTime)", icon: "trash.fill")
+        showToast("已从手表移除闹钟 \(alarm.formattedTime)", icon: "trash.fill")
     }
 
     func refreshAndPushWeather() {
@@ -836,7 +938,11 @@ final class AppState: ObservableObject {
         Task {
             defer { self.isSyncingHealthKit = false }
             do {
-                let summary = try await healthKit.saveFullDailyBundle(night: activeSleepNight, snapshot: dailySnapshot)
+                let summary = try await healthKit.saveFullDailyBundle(
+                    night: activeSleepNight,
+                    snapshot: dailySnapshot,
+                    isLiveWatchData: hasLiveWatchHealthData
+                )
                 appendLog(.rx, "HealthKit 全量提交成功: \(summary)")
                 showToast(summary, icon: "heart.fill")
             } catch {
