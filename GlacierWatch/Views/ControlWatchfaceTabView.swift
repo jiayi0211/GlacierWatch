@@ -556,8 +556,14 @@ struct ControlWatchfaceTabView: View {
         .glacierCard()
     }
 
+    private let bedtimePresetMinutes: [Int] = [1350, 1380, 1410, 0]
+    private let morningPresetMinutes: [Int] = [450, 480, 510, 540]
+
     private var smartRemindersCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let bedtimeTitle = String(format: "每晚就寝准备提醒 (%02d:%02d)", app.settings.bedtimeReminderHour, app.settings.bedtimeReminderMinute)
+        let morningTitle = String(format: "每日早安精力简报 (%02d:%02d)", app.settings.morningBriefHour, app.settings.morningBriefMinute)
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Label("智能本地提醒（经 ANCS 震表）", systemImage: "bell.and.waves.left.and.right.fill")
                     .font(.system(size: 13.5, weight: .bold))
@@ -580,62 +586,69 @@ struct ControlWatchfaceTabView: View {
             )
             Divider()
             monitorToggleRow(
-                title: "每晚就寝准备提醒 (\(String(format: "%02d:%02d", app.settings.bedtimeReminderHour, app.settings.bedtimeReminderMinute)))",
+                title: bedtimeTitle,
                 subtitle: "提前 30 分钟提醒放下手机，稳住就寝规律分",
                 isOn: Binding(get: { app.settings.bedtimeReminderEnabled }, set: { app.settings.bedtimeReminderEnabled = $0; app.applySmartReminders() })
             )
             if app.settings.bedtimeReminderEnabled {
-                HStack(spacing: 8) {
-                    Text("提醒时刻").font(.system(size: 11.5)).foregroundColor(.secondary)
-                    Spacer()
-                    ForEach([22 * 60 + 30, 23 * 60, 23 * 60 + 30, 0], id: \.self) { totalMin in
-                        let h = totalMin / 60
-                        let m = totalMin % 60
-                        let selected = app.settings.bedtimeReminderHour == h && app.settings.bedtimeReminderMinute == m
-                        Button(String(format: "%02d:%02d", h, m)) {
-                            app.settings.bedtimeReminderHour = h
-                            app.settings.bedtimeReminderMinute = m
-                            app.applySmartReminders()
-                        }
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
-                        .foregroundColor(selected ? .white : GlacierTheme.deepBlue)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(selected ? GlacierTheme.accentBlue : GlacierTheme.accentBlue.opacity(0.12)))
-                        .buttonStyle(.plain)
-                    }
+                reminderTimePresetRow(
+                    label: "提醒时刻",
+                    presets: bedtimePresetMinutes,
+                    selectedHour: app.settings.bedtimeReminderHour,
+                    selectedMinute: app.settings.bedtimeReminderMinute
+                ) { h, m in
+                    app.settings.bedtimeReminderHour = h
+                    app.settings.bedtimeReminderMinute = m
+                    app.applySmartReminders()
                 }
             }
             Divider()
             monitorToggleRow(
-                title: "每日早安精力简报 (\(String(format: "%02d:%02d", app.settings.morningBriefHour, app.settings.morningBriefMinute)))",
+                title: morningTitle,
                 subtitle: "推送昨日睡眠评分、身体电量与今日训练建议",
                 isOn: Binding(get: { app.settings.morningBriefEnabled }, set: { app.settings.morningBriefEnabled = $0; app.applySmartReminders() })
             )
             if app.settings.morningBriefEnabled {
-                HStack(spacing: 8) {
-                    Text("推送时刻").font(.system(size: 11.5)).foregroundColor(.secondary)
-                    Spacer()
-                    ForEach([7 * 60 + 30, 8 * 60, 8 * 60 + 30, 9 * 60], id: \.self) { totalMin in
-                        let h = totalMin / 60
-                        let m = totalMin % 60
-                        let selected = app.settings.morningBriefHour == h && app.settings.morningBriefMinute == m
-                        Button(String(format: "%02d:%02d", h, m)) {
-                            app.settings.morningBriefHour = h
-                            app.settings.morningBriefMinute = m
-                            app.applySmartReminders()
-                        }
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
-                        .foregroundColor(selected ? .white : GlacierTheme.deepBlue)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(selected ? GlacierTheme.accentBlue : GlacierTheme.accentBlue.opacity(0.12)))
-                        .buttonStyle(.plain)
-                    }
+                reminderTimePresetRow(
+                    label: "推送时刻",
+                    presets: morningPresetMinutes,
+                    selectedHour: app.settings.morningBriefHour,
+                    selectedMinute: app.settings.morningBriefMinute
+                ) { h, m in
+                    app.settings.morningBriefHour = h
+                    app.settings.morningBriefMinute = m
+                    app.applySmartReminders()
                 }
             }
         }
         .glacierCard()
+    }
+
+    private func reminderTimePresetRow(
+        label: String,
+        presets: [Int],
+        selectedHour: Int,
+        selectedMinute: Int,
+        onSelect: @escaping (Int, Int) -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(label).font(.system(size: 11.5)).foregroundColor(.secondary)
+            Spacer()
+            ForEach(presets, id: \.self) { totalMin in
+                let h = totalMin / 60
+                let m = totalMin % 60
+                let selected = (selectedHour == h && selectedMinute == m)
+                Button(String(format: "%02d:%02d", h, m)) {
+                    onSelect(h, m)
+                }
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .foregroundColor(selected ? .white : GlacierTheme.deepBlue)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(selected ? GlacierTheme.accentBlue : GlacierTheme.accentBlue.opacity(0.12)))
+                .buttonStyle(.plain)
+            }
+        }
     }
 
     private var nfcTransitCard: some View {
