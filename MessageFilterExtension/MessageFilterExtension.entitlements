@@ -4,7 +4,7 @@
 <dict>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.com.glacierwatch.k65companion</string>
+		<string>group.com.commonuse.magic</string>
 	</array>
 </dict>
 </plist>

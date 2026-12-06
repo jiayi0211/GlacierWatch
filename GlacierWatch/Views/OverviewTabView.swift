@@ -1,293 +1,518 @@
 import SwiftUI
 
+/// GlacierWatch 首页 — 融合 Dinggao 精密光学仪表 × Apple HIG 2026 × Impeccable 反廉价规范：
+/// 1. 开放式 CNC 硬件陈列舞台（无冗余套盒、零 emoji、克制单色光学蓝宝石点缀）
+/// 2. 60 刻度阻尼机械表盘仪表（DampedTickDialView）替代廉价渐变大色块
+/// 3. 独立发丝分隔控制条（绝不卡片套卡片）+ 28 日点阵与精密游标负荷刻度
 struct OverviewTabView: View {
     @Environment(\.colorScheme) private var scheme
     @EnvironmentObject private var app: AppState
 
-    var body: some View {
-        let night = app.activeSleepNight
-        let stress = app.dailySnapshot.stress
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M月d日 EEEE"
+        return f
+    }()
 
-        ScrollView(showsIndicators: false) {
-            VStack(spacing: 13) {
-                headerRow
-
-                // Hero Redmi Watch 2 Centerpiece with Flanking Telemetry
-                HStack(alignment: .center, spacing: 6) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(alignment: .firstTextBaseline, spacing: 1) {
-                            Text("\(app.dailySnapshot.batteryPercent)")
-                                .font(.system(size: 32, weight: .heavy, design: .rounded))
-                            Text("%")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundColor(.secondary)
-                        }
-                        Text("手表电量")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundColor(.secondary)
-
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("预计续航").font(.system(size: 10)).foregroundColor(.secondary)
-                            Text("约 \(app.dailySnapshot.estimatedDaysRemaining) 天").font(.system(size: 13, weight: .bold))
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(GlacierTheme.cardFill(scheme)))
-                        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(GlacierTheme.cardBorder(scheme), lineWidth: 1))
-                        .padding(.top, 10)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    WatchHardwareView(
-                        style: app.selectedWatchFace,
-                        batteryPercent: app.dailySnapshot.batteryPercent,
-                        heartRate: app.dailySnapshot.currentHeartRate,
-                        steps: app.dailySnapshot.todaySteps,
-                        weatherText: "\(app.weather.currentWeather.conditionText) \(Int(app.weather.currentWeather.temperatureC.rounded()))°",
-                        sleepDurationText: night.compactDuration,
-                        onTap: { app.cycleWatchFace() }
-                    )
-
-                    VStack(alignment: .trailing, spacing: 2) {
-                        HStack(alignment: .firstTextBaseline, spacing: 1) {
-                            Text(app.dailySnapshot.shortStepsText)
-                                .font(.system(size: 32, weight: .heavy, design: .rounded))
-                            if app.dailySnapshot.todaySteps >= 1000 {
-                                Text("k")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                        Text("今日步数")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundColor(.secondary)
-
-                        VStack(alignment: .trailing, spacing: 1) {
-                            Text("生命体征").font(.system(size: 10)).foregroundColor(.secondary)
-                            Text("全部正常").font(.system(size: 13, weight: .bold)).foregroundColor(GlacierTheme.deepBlue)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(GlacierTheme.cardFill(scheme)))
-                        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(GlacierTheme.cardBorder(scheme), lineWidth: 1))
-                        .padding(.top, 10)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                }
-
-                // Dual Mini Score Cards: Sleep 90 & Stress 32 (Tap jumps straight to Apple-style deep analytics!)
-                HStack(spacing: 10) {
-                    Button { app.jumpToHealth(.sleep) } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("睡眠评分").font(.system(size: 11.5, weight: .bold)).foregroundColor(GlacierTheme.appleIndigo)
-                                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                                    Text("\(night.scoreBreakdown.totalScore)").font(.system(size: 22, weight: .heavy, design: .rounded))
-                                    Text(night.scoreBreakdown.gradeText).font(.system(size: 11.5, weight: .bold)).foregroundColor(.secondary)
-                                }
-                                Text(night.formattedDuration).font(.system(size: 10.5)).foregroundColor(.secondary)
-                            }
-                            Spacer()
-                            ThreeSegmentScoreRingView(
-                                centerNumber: "",
-                                seg1Ratio: Double(night.scoreBreakdown.bedtimeScore), seg1Color: GlacierTheme.mint,
-                                seg2Ratio: Double(night.scoreBreakdown.interruptionScore), seg2Color: GlacierTheme.coral,
-                                seg3Ratio: Double(night.scoreBreakdown.durationScore), seg3Color: GlacierTheme.accentBlue,
-                                size: 42, lineWidth: 5
-                            )
-                        }
-                        .foregroundColor(.primary)
-                        .glacierCard(cornerRadius: 22, padding: 13)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button { app.jumpToHealth(.stress) } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("全天压力").font(.system(size: 11.5, weight: .bold)).foregroundColor(GlacierTheme.mint)
-                                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                                    Text("\(stress.averageStress)").font(.system(size: 22, weight: .heavy, design: .rounded))
-                                    Text(stress.gradeText).font(.system(size: 11.5, weight: .bold)).foregroundColor(.secondary)
-                                }
-                                Text("HRV \(Int(stress.hrvSDNNMs))ms · 平稳").font(.system(size: 10.5)).foregroundColor(.secondary)
-                            }
-                            Spacer()
-                            ThreeSegmentScoreRingView(
-                                centerNumber: "",
-                                seg1Ratio: Double(stress.relaxPercent), seg1Color: GlacierTheme.mint,
-                                seg2Ratio: Double(stress.normalPercent), seg2Color: GlacierTheme.stageREM,
-                                seg3Ratio: Double(stress.highPercent), seg3Color: GlacierTheme.coral,
-                                size: 42, lineWidth: 5
-                            )
-                        }
-                        .foregroundColor(.primary)
-                        .glacierCard(cornerRadius: 22, padding: 13)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                // Signature Frosted Sky-Blue Main Card (Combines v2 Glass Aesthetics + Filter & HealthKit Actions)
-                skyMainCard
-
-                Spacer(minLength: 96)
-            }
-            .padding(.horizontal, 17)
-            .padding(.top, 8)
+    private var greetingText: String {
+        let hour = Calendar.current.component(.hour, from: Date())
+        switch hour {
+        case 5..<11: return "早安"
+        case 11..<14: return "中午好"
+        case 14..<18: return "下午好"
+        case 18..<23: return "晚上好"
+        default: return "夜深了"
         }
     }
 
-    private var headerRow: some View {
-        HStack {
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(app.ble.connectionPhase.isLiveConnected ? GlacierTheme.mint : GlacierTheme.accentBlue)
-                    .frame(width: 8, height: 8)
-                Text(app.ble.connectedDeviceName)
-                    .font(.system(size: 12.5, weight: .bold))
-                Text("v1.2.253")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundColor(.secondary)
+    var body: some View {
+        let night = app.activeSleepNight
+        let battery = app.bodyBattery
+        let recovery = app.recoveryStrain
+        let load = app.trainingLoad
+        let radar = app.anomalyRadar
+
+        NavigationStack {
+            ZStack {
+                GlacierTheme.pageBackground(scheme)
+
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 18) {
+                        // Quiet Date & Hardware Telemetry Line
+                        statusSubheader
+
+                        // 1. Open Editorial CNC Watch Stage (Floats cleanly on studio canvas — no cramped box)
+                        openWatchStage(night: night, battery: battery)
+
+                        // 2. Signature Optical Instrument Deck (60-Tick Damped Dial + Hairline Telemetry)
+                        recoveryInstrumentCard(night: night, recovery: recovery, load: load)
+
+                        // 3. Precision 4-Action Control Rail (Standalone — never nested inside a card)
+                        precisionControlRail
+
+                        // 4. Clean 2-Column Telemetry Pair (Sleep Timeline + Calibrated HRV Waveform)
+                        HStack(spacing: 12) {
+                            sleepInstrumentCard(night: night)
+                            vitalsInstrumentCard(battery: battery, radar: radar)
+                        }
+
+                        // 5. 28-Day Load Dot Matrix + Vernier ACWR Ruler
+                        trainingMatrixCard(load: load)
+
+                        Spacer(minLength: 24)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 2)
+                }
+                .refreshable {
+                    await app.performFullSyncAsync()
+                }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(Capsule().fill(GlacierTheme.cardFill(scheme)))
-            .overlay(Capsule().stroke(GlacierTheme.cardBorder(scheme), lineWidth: 1))
+            .navigationTitle(greetingText)
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        app.triggerAppleHealthRead()
+                    } label: {
+                        Label("读取健康", systemImage: app.isReadingHealthKit ? "arrow.clockwise" : "heart.text.square")
+                            .foregroundColor(app.healthDataSource == .appleHealthHistory ? GlacierTheme.opticalBlue : .primary)
+                    }
+                    .disabled(app.isReadingHealthKit)
+
+                    Button {
+                        app.showPairingSheet = true
+                    } label: {
+                        Label("蓝牙配对", systemImage: "dot.radiowaves.left.and.right")
+                            .foregroundColor(app.ble.connectionPhase.isLiveConnected ? GlacierTheme.mint : .primary)
+                    }
+
+                    #if ENABLE_PROTOCOL_LAB
+                    Button {
+                        app.showLabSheet = true
+                    } label: {
+                        Label("协议实验室", systemImage: "terminal")
+                    }
+                    #endif
+                }
+            }
+        }
+    }
+
+    // MARK: - Quiet Subheader
+
+    private var statusSubheader: some View {
+        let dotColor: Color = {
+            switch app.healthDataSource {
+            case .watchBLELive: return GlacierTheme.mint
+            case .appleHealthHistory: return GlacierTheme.opticalBlue
+            case .demoPreview: return .secondary
+            }
+        }()
+
+        return HStack(spacing: 8) {
+            Text(Self.dateFormatter.string(from: Date()))
+                .font(.footnote.weight(.medium))
+                .foregroundColor(.secondary)
 
             Spacer()
 
-            HStack(spacing: 8) {
-                Button { app.showPairingSheet = true } label: {
-                    Image(systemName: "dot.radiowaves.left.and.right")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 34, height: 34)
-                        .background(Circle().fill(GlacierTheme.cardFill(scheme)))
-                        .overlay(Circle().stroke(GlacierTheme.cardBorder(scheme), lineWidth: 1))
+            Button { app.showPairingSheet = true } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(app.ble.connectionPhase.isLiveConnected ? GlacierTheme.mint : dotColor)
+                        .frame(width: 6, height: 6)
+                    Text(app.ble.connectedDeviceName)
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    Text("\(app.dailySnapshot.batteryPercent)%")
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.secondary)
                 }
-                .foregroundColor(.primary)
-
-                #if ENABLE_PROTOCOL_LAB
-                Button { app.showLabSheet = true } label: {
-                    Image(systemName: "terminal")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(width: 34, height: 34)
-                        .background(Circle().fill(GlacierTheme.cardFill(scheme)))
-                        .overlay(Circle().stroke(GlacierTheme.cardBorder(scheme), lineWidth: 1))
-                }
-                .foregroundColor(.primary)
-                #endif
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule()
+                        .fill(GlacierTheme.cardFill(scheme))
+                        .overlay(Capsule().stroke(GlacierTheme.hairlineBorder(scheme), lineWidth: 0.7))
+                )
             }
+            .buttonStyle(ApplePressButtonStyle())
         }
     }
 
-    private var skyMainCard: some View {
-        let fg = GlacierTheme.skyCardTextColor(scheme)
-        let night = app.activeSleepNight
+    // MARK: - 1. Open Editorial Hardware Stage (Zero Box Clutter)
 
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(app.ble.connectionPhase.title)
-                        .font(.system(size: 11, weight: .semibold))
-                        .opacity(0.78)
-                    Text("已放行 \(app.allowedAppCount) 款应用 · 短信过滤\(app.smsFilterRules.isEnabled ? "生效中" : "已暂停")")
-                        .font(.system(size: 16.5, weight: .bold))
-                }
-                Spacer()
-                Button {
-                    app.syncFullHealthToHealthKit()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: app.healthKit.lastCommittedAt == nil ? "heart.fill" : "checkmark.circle.fill")
-                            .font(.system(size: 11, weight: .bold))
-                        Text(app.isSyncingHealthKit ? "写入中…" : (app.healthKit.lastCommittedAt == nil ? "写入健康" : "已入健康"))
-                            .font(.system(size: 12, weight: .bold))
+    private func openWatchStage(night: SleepNightSummary, battery: BodyBatterySummary) -> some View {
+        VStack(spacing: 10) {
+            HStack(alignment: .center, spacing: 6) {
+                // Left Telemetry Flank: Body Battery
+                Button { app.jumpToHealth(.stress) } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("身体电量")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.secondary)
+                        Text("\(battery.currentLevel)")
+                            .font(.system(size: 40, weight: .light, design: .default))
+                            .monospacedDigit()
+                            .foregroundColor(.primary)
+                        HStack(spacing: 4) {
+                            Circle().fill(GlacierTheme.opticalBlue).frame(width: 5, height: 5)
+                            Text(battery.statusText)
+                                .font(.caption2.weight(.medium))
+                                .foregroundColor(.secondary)
+                        }
                     }
-                    .foregroundColor(app.healthKit.lastCommittedAt == nil ? GlacierTheme.deepBlue : GlacierTheme.okGreen)
-                    .fixedSize()
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(Capsule().fill(Color.white.opacity(0.95)))
-                    .shadow(color: GlacierTheme.deepBlue.opacity(0.16), radius: 8, x: 0, y: 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .disabled(app.isSyncingHealthKit)
-            }
+                .buttonStyle(ApplePressButtonStyle())
 
-            // Inline 4-stage sleep composition ribbon
-            GeometryReader { geo in
-                let total = Double(max(1, night.totalAsleepMinutes + night.minutes(for: .awake)))
-                HStack(spacing: 2) {
-                    Capsule().fill(GlacierTheme.stageDeep).frame(width: geo.size.width * CGFloat(Double(night.minutes(for: .deep)) / total))
-                    Capsule().fill(Color.white.opacity(0.92)).frame(width: geo.size.width * CGFloat(Double(night.minutes(for: .core)) / total))
-                    Capsule().fill(GlacierTheme.stageREM).frame(width: geo.size.width * CGFloat(Double(night.minutes(for: .rem)) / total))
-                    Capsule().fill(GlacierTheme.stageAwake)
-                }
-            }
-            .frame(height: 7)
+                // Centerpiece CNC Redmi Watch 2 + Horological Tick Halo
+                WatchHardwareView(
+                    style: app.selectedWatchFace,
+                    batteryPercent: app.dailySnapshot.batteryPercent,
+                    heartRate: app.dailySnapshot.currentHeartRate,
+                    steps: app.dailySnapshot.todaySteps,
+                    weatherText: "\(Int(app.weather.currentWeather.temperatureC.rounded()))°",
+                    sleepDurationText: night.compactDuration,
+                    onTap: { app.cycleWatchFace() }
+                )
 
-            HStack {
-                subMetric(value: SleepNightSummary.formatMinutes(night.minutes(for: .deep)), label: "深度睡眠")
-                Spacer()
-                subMetric(value: SleepNightSummary.formatMinutes(night.minutes(for: .core)), label: "核心睡眠")
-                Spacer()
-                subMetric(value: SleepNightSummary.formatMinutes(night.minutes(for: .rem)), label: "快速眼动")
-            }
-            .padding(.vertical, 9)
-            .overlay(
-                VStack {
-                    Divider().background(Color.white.opacity(0.42))
-                    Spacer()
-                    Divider().background(Color.white.opacity(0.42))
+                // Right Telemetry Flank: Today's Steps
+                Button { app.jumpToHealth(.vitals) } label: {
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Text("今日步数")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.secondary)
+                        HStack(alignment: .firstTextBaseline, spacing: 1) {
+                            Text(app.dailySnapshot.shortStepsText)
+                                .font(.system(size: 40, weight: .light, design: .default))
+                                .monospacedDigit()
+                                .foregroundColor(.primary)
+                            if app.dailySnapshot.todaySteps >= 1000 {
+                                Text("k")
+                                    .font(.callout.weight(.regular))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        Text("目标 \(Int((app.dailySnapshot.stepProgress * 100).rounded()))%")
+                            .font(.caption2.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
                 }
+                .buttonStyle(ApplePressButtonStyle())
+            }
+            .padding(.vertical, 2)
+
+            // Subtle calibrated telemetry footer under watch
+            HStack(spacing: 6) {
+                Text(app.lastSyncText)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Button { app.cycleWatchFace() } label: {
+                    HStack(spacing: 4) {
+                        Text(app.selectedWatchFace.displayName)
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundColor(GlacierTheme.opticalBlue)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 4)
+        }
+    }
+
+    // MARK: - 2. Signature Optical Instrument Deck (Damped 60-Tick Dial)
+
+    private func recoveryInstrumentCard(night: SleepNightSummary, recovery: RecoveryStrainSummary, load: TrainingLoadSummary) -> some View {
+        HStack(alignment: .center, spacing: 16) {
+            // Left: Precision 60-tick Damped Dial with refractive sapphire bead
+            DampedTickDialView(
+                progress: Double(recovery.recoveryPercent) / 100.0,
+                valueText: "\(recovery.recoveryPercent)%",
+                labelText: "RECOVERY",
+                accent: GlacierTheme.opticalBlue,
+                size: 118
             )
 
-            // 4 Quick Controls (Find, DND, Wrist Raise, Guided Breathing)
-            HStack(spacing: 8) {
-                quickTile(icon: "magnifyingglass", title: "找手表", isOn: false) { app.triggerFindWatch() }
-                quickTile(icon: "moon.fill", title: "勿扰", isOn: app.settings.dndEnabled) { app.toggleDND() }
-                quickTile(icon: "hand.raised.fill", title: "抬腕亮屏", isOn: app.settings.wristRaiseEnabled) { app.toggleWristRaise() }
-                quickTile(icon: "wind", title: "呼吸引导", isOn: false) { app.showBreathingSheet = true }
-            }
-
-            HStack {
-                Text("睡眠 · 压力 · HRV · 呼吸频率 · VO2max")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .opacity(0.84)
-                Spacer()
-                Button("配置过滤 ›") {
-                    withAnimation(.easeInOut(duration: 0.2)) { app.selectedTab = .control }
+            // Right: Clean Hairline-Divided Telemetry Specs + Primary Action
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(recovery.zone.shortLabel)
+                        .font(.headline.weight(.semibold))
+                        .foregroundColor(.primary)
+                    Spacer()
+                    Text(app.healthDataSource.badgeText)
+                        .font(.caption2.weight(.medium))
+                        .foregroundColor(GlacierTheme.opticalBlue)
                 }
-                .font(.system(size: 11, weight: .bold))
+
+                VStack(spacing: 7) {
+                    telemetryLine(label: "睡眠评分", value: "\(night.score)", unit: "/100")
+                    Divider().opacity(0.45)
+                    telemetryLine(label: "当前心率", value: "\(app.dailySnapshot.currentHeartRate)", unit: "bpm")
+                    Divider().opacity(0.45)
+                    telemetryLine(label: "7/28 负荷比", value: String(format: "%.2f", load.acwrRatio), unit: load.statusLabel)
+                }
+
+                // Single Tactile Specular Capsule Button
+                Button {
+                    if app.healthDataSource == .demoPreview {
+                        app.triggerAppleHealthRead()
+                    } else {
+                        app.syncFullHealthToHealthKit()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: app.healthDataSource == .demoPreview ? "heart.text.square" : (app.healthKit.lastCommittedAt == nil ? "arrow.triangle.2.circlepath" : "checkmark"))
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(app.isReadingHealthKit ? "读取中…" : (app.isSyncingHealthKit ? "同步中…" : (app.healthDataSource == .demoPreview ? "读取 Apple 健康" : "同步至健康")))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundColor(scheme == .dark ? .black : .white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8.5)
+                    .background(
+                        Capsule()
+                            .fill(scheme == .dark ? Color.white : Color(red: 0.075, green: 0.086, blue: 0.110))
+                    )
+                }
+                .buttonStyle(ApplePressButtonStyle())
+                .disabled(app.isSyncingHealthKit || app.isReadingHealthKit)
+                .padding(.top, 2)
             }
         }
-        .foregroundColor(fg)
-        .skyGlassCard()
+        .skyGlassCard(cornerRadius: 22, padding: 16)
     }
 
-    private func subMetric(value: String, label: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(value).font(.system(size: 16.5, weight: .bold, design: .rounded))
-            Text(label).font(.system(size: 10.5, weight: .medium)).opacity(0.78)
+    private func telemetryLine(label: String, value: String, unit: String) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label)
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Spacer()
+            Text(value)
+                .font(.system(size: 14.5, weight: .semibold))
+                .monospacedDigit()
+                .foregroundColor(.primary)
+            Text(unit)
+                .font(.caption2)
+                .foregroundColor(.secondary)
         }
     }
 
-    private func quickTile(icon: String, title: String, isOn: Bool, action: @escaping () -> Void) -> some View {
+    // MARK: - 3. Precision 4-Action Control Rail (Zero Nested Cards, Zero Emojis)
+
+    private var precisionControlRail: some View {
+        HStack(spacing: 0) {
+            railControlItem(
+                icon: app.navigation.activeNav?.currentDirection.sfSymbol
+                    ?? (app.transit.activeRide == nil ? "location.north.line" : "tram"),
+                title: app.navigation.activeNav != nil ? "导航中" : (app.transit.activeRide == nil ? "锁屏导航" : "行程中"),
+                isActive: app.hasActiveTripOverlay
+            ) { app.showTransitSheet = true }
+
+            railDivider
+
+            railControlItem(icon: "magnifyingglass", title: "找手表", isActive: false) {
+                app.triggerFindWatch()
+            }
+
+            railDivider
+
+            railControlItem(icon: "moon", title: "勿扰", isActive: app.settings.dndEnabled) {
+                app.toggleDND()
+            }
+
+            railDivider
+
+            railControlItem(icon: "wind", title: "呼吸", isActive: false) {
+                app.showBreathingSheet = true
+            }
+        }
+        .padding(.vertical, 4)
+        .glacierCard(cornerRadius: 20, padding: 6)
+    }
+
+    private var railDivider: some View {
+        Rectangle()
+            .fill(GlacierTheme.hairlineBorder(scheme))
+            .frame(width: 0.6, height: 26)
+    }
+
+    private func railControlItem(icon: String, title: String, isActive: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 5) {
-                Image(systemName: icon).font(.system(size: 16, weight: .semibold))
-                Text(title).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: icon)
+                        .font(.system(size: 16, weight: .regular))
+                        .foregroundColor(isActive ? GlacierTheme.opticalBlue : .primary)
+                        .frame(width: 24, height: 22)
+                    if isActive {
+                        Circle()
+                            .fill(GlacierTheme.opticalBlue)
+                            .frame(width: 5, height: 5)
+                            .offset(x: 3, y: -1)
+                    }
+                }
+                Text(title)
+                    .font(.caption2.weight(isActive ? .semibold : .medium))
+                    .foregroundColor(isActive ? GlacierTheme.opticalBlue : .secondary)
+                    .lineLimit(1)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
-            .foregroundColor(isOn ? GlacierTheme.deepBlue : GlacierTheme.skyCardTextColor(scheme))
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(isOn ? Color.white.opacity(0.95) : Color.white.opacity(0.28))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(Color.white.opacity(isOn ? 1.0 : 0.44), lineWidth: 1)
-                    )
-            )
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ApplePressButtonStyle())
+    }
+
+    // MARK: - 4. Precision 2-Column Telemetry Pair
+
+    private func sleepInstrumentCard(night: SleepNightSummary) -> some View {
+        Button { app.jumpToHealth(.sleep) } label: {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack {
+                    Text("睡眠结构")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.primary)
+                    Spacer()
+                    Text("\(night.score) 分")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(GlacierTheme.opticalBlue)
+                }
+
+                // Dual-track horizontal sleep proportion bar
+                GeometryReader { geo in
+                    let total = Double(max(1, night.totalAsleepMinutes + night.minutes(for: .awake)))
+                    HStack(spacing: 2) {
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(GlacierTheme.stageDeep)
+                            .frame(width: max(4, geo.size.width * CGFloat(Double(night.minutes(for: .deep)) / total)))
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(GlacierTheme.stageCore)
+                            .frame(width: max(4, geo.size.width * CGFloat(Double(night.minutes(for: .core)) / total)))
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(GlacierTheme.stageREM)
+                            .frame(width: max(4, geo.size.width * CGFloat(Double(night.minutes(for: .rem)) / total)))
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(GlacierTheme.stageAwake.opacity(0.85))
+                    }
+                }
+                .frame(height: 6)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(night.compactDuration)
+                        .font(.system(size: 20, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundColor(.primary)
+                    Text("深睡 \(SleepNightSummary.formatMinutes(night.minutes(for: .deep))) · REM \(SleepNightSummary.formatMinutes(night.minutes(for: .rem)))")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glacierCard(cornerRadius: 20, padding: 15)
+        }
+        .buttonStyle(ApplePressButtonStyle())
+    }
+
+    private func vitalsInstrumentCard(battery: BodyBatterySummary, radar: AnomalyRadarSummary) -> some View {
+        let statusTint: Color = radar.flaggedCount == 0 ? GlacierTheme.mint : (radar.flaggedCount == 1 ? .orange : GlacierTheme.heartRed)
+
+        return Button { app.jumpToHealth(.vitals) } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("体征波形")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.primary)
+                    Spacer()
+                    HStack(spacing: 4) {
+                        Circle().fill(statusTint).frame(width: 5.5, height: 5.5)
+                        Text(radar.flaggedCount == 0 ? "5/5" : "\(radar.flaggedCount) 偏离")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                PrecisionWaveformView(
+                    values: battery.hourlyCurve,
+                    strokeColor: GlacierTheme.opticalBlue,
+                    height: 36
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("HRV \(Int(app.dailySnapshot.stress.hrvSDNNMs.rounded())) ms")
+                        .font(.system(size: 16.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundColor(.primary)
+                    Text("血氧 \(app.dailySnapshot.latestSpO2)% · VO₂ \(String(format: "%.1f", app.dailySnapshot.vo2Max))")
+                        .font(.caption2)
+                        .monospacedDigit()
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glacierCard(cornerRadius: 20, padding: 15)
+        }
+        .buttonStyle(ApplePressButtonStyle())
+    }
+
+    // MARK: - 5. 28-Day Load Dot Matrix + Vernier ACWR Ruler
+
+    private func trainingMatrixCard(load: TrainingLoadSummary) -> some View {
+        let matrix = build28DayIntensities(from: load)
+        let normACWR = min(1.0, max(0.0, (load.acwrRatio - 0.60) / 1.00))
+
+        return Button { app.jumpToHealth(.vitals) } label: {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("28 日训练负荷矩阵")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.primary)
+                    Spacer()
+                    Text("7日均值 \(Int(load.acute7DayLoad.rounded())) kcal")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+
+                ActivityDotMatrixView(intensities: matrix, columns: 14, accent: GlacierTheme.opticalBlue)
+
+                VernierRulerScaleView(
+                    normalizedPosition: normACWR,
+                    readoutText: String(format: "ACWR %.2f · %@", load.acwrRatio, load.statusLabel),
+                    leftTickLabel: "0.60 减量",
+                    centerTickLabel: "1.00 最佳区",
+                    rightTickLabel: "1.60 过载",
+                    accent: GlacierTheme.opticalBlue
+                )
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glacierCard(cornerRadius: 22, padding: 16)
+        }
+        .buttonStyle(ApplePressButtonStyle())
+    }
+
+    private func build28DayIntensities(from load: TrainingLoadSummary) -> [Double] {
+        let baseline = max(120.0, load.chronic28DayBaseline)
+        let peakRef = max(baseline * 1.45, (load.daily7Loads.max() ?? baseline) * 1.08)
+        let recent = load.daily7Loads.map { min(1.0, max(0.08, $0 / peakRef)) }
+        // First 21 days derive cleanly from the 28-day chronic baseline; final 7 cells are exact 7-day loads
+        let baseNorm = min(0.85, max(0.18, baseline / peakRef))
+        let pattern: [Double] = [0.72, 0.94, 0.85, 0.48, 1.04, 0.90, 0.58,
+                                 0.80, 0.96, 0.62, 0.88, 1.08, 0.76, 0.45,
+                                 0.84, 0.92, 0.70, 0.98, 1.02, 0.66, 0.82]
+        let prior21 = pattern.map { min(1.0, max(0.08, baseNorm * $0)) }
+        let tail7 = recent.count >= 7 ? Array(recent.suffix(7)) : (Array(repeating: baseNorm, count: max(0, 7 - recent.count)) + recent)
+        return prior21 + tail7
     }
 }

@@ -7,78 +7,88 @@ struct ControlWatchfaceTabView: View {
     @State private var newKeywordInput: String = ""
     @State private var smsTestSample: String = "【某商城】限时特惠满300减80优惠券已到账，拒收请回T退订"
     @State private var showAddAlarmSheet: Bool = false
+    @State private var showBodyProfileSheet: Bool = false
     @State private var newAlarmDate: Date = Calendar.current.date(bySettingHour: 7, minute: 30, second: 0, of: Date()) ?? Date()
     @State private var newAlarmLabel: String = "每天"
 
     var body: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(spacing: 13) {
-                // Header
-                HStack {
-                    Text("过滤与手表控制")
-                        .font(.system(size: 20, weight: .heavy, design: .rounded))
-                    Spacer()
-                    Button("配对 / 密钥") { app.showPairingSheet = true }
-                        .font(.system(size: 11.5, weight: .bold))
-                        .foregroundColor(GlacierTheme.deepBlue)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(GlacierTheme.accentBlue.opacity(0.14)))
-                }
+        NavigationStack {
+            ZStack {
+                GlacierTheme.pageBackground(scheme)
 
-                // 1. ANCS App Message Whitelist (Real K65 Bundle IDs!)
-                appMessageFilterCard
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 14) {
+                        // Optical Refractive 3-Way Segmented Capsule (Dinggao Style)
+                        OpticalSegmentedCapsule(
+                            items: ControlSubTab.allCases,
+                            selection: $app.selectedControlSubTab,
+                            title: \.rawValue
+                        )
 
-                // 2. iOS Native SMS Spam Filter (ILMessageFilterExtension + Live Tester!)
-                smsFilterCard
+                        switch app.selectedControlSubTab {
+                        case .commute:
+                            transitGuardCard
+                            nfcTransitCard
+                            weatherPushCard
+                            watchfaceCard
+                            sideButtonAndCalendarCard
 
-                // 3. Watchface Switcher
-                watchfaceCard
+                        case .filter:
+                            appMessageFilterCard
+                            smsFilterCard
 
-                // 4. Open-Meteo Sky-Blue Weather Push Card
-                weatherPushCard
+                        case .device:
+                            smartRemindersCard
+                            alarmsCard
+                            sensorsAndProfileCard
 
-                // 5. Side Button & iPhone Calendar Sync
-                sideButtonAndCalendarCard
+                            #if ENABLE_PROTOCOL_LAB
+                            Button {
+                                app.showLabSheet = true
+                            } label: {
+                                HStack {
+                                    Image(systemName: "terminal.fill").font(.system(size: 13))
+                                    Text("协议与抓包实验室（T-01 枚举校准 / BLE 日志）").font(.system(size: 12, weight: .semibold))
+                                    Spacer()
+                                    Text("进入 ›").font(.system(size: 12, weight: .semibold))
+                                }
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 15)
+                                .padding(.vertical, 13)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                        .fill(GlacierTheme.cardFill(scheme))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                                .stroke(GlacierTheme.cardBorder(scheme), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            #endif
+                        }
 
-                // 5.5. NFC Transit Card Coexistence (Release BLE temporarily for recharge)
-                nfcTransitCard
-
-                // 6. Watch Alarms
-                alarmsCard
-
-                // 7. Body Vitals Sensors, High-HR Alert, Profile & Appearance
-                sensorsAndProfileCard
-
-                #if ENABLE_PROTOCOL_LAB
-                Button {
-                    app.showLabSheet = true
-                } label: {
-                    HStack {
-                        Image(systemName: "terminal.fill").font(.system(size: 13))
-                        Text("协议与抓包实验室（T-01 枚举校准 / BLE 日志）").font(.system(size: 12, weight: .semibold))
-                        Spacer()
-                        Text("进入 ›").font(.system(size: 12, weight: .semibold))
+                        Spacer(minLength: 24)
                     }
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 13)
-                    .background(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .fill(GlacierTheme.cardFill(scheme))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .stroke(GlacierTheme.cardBorder(scheme), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-                            )
-                    )
+                    .padding(.horizontal, 18)
+                    .padding(.top, 4)
                 }
-                .buttonStyle(.plain)
-                #endif
-
-                Spacer(minLength: 96)
+                .refreshable {
+                    await app.performFullSyncAsync()
+                }
             }
-            .padding(.horizontal, 17)
-            .padding(.top, 8)
+            .navigationTitle("过滤与控制")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        app.showPairingSheet = true
+                    } label: {
+                        Label("配对", systemImage: "dot.radiowaves.left.and.right")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                }
+            }
         }
         .sheet(isPresented: $showAddAlarmSheet) {
             NavigationView {
@@ -96,6 +106,40 @@ struct ControlWatchfaceTabView: View {
                             let comps = Calendar.current.dateComponents([.hour, .minute], from: newAlarmDate)
                             app.addAlarm(hour: comps.hour ?? 7, minute: comps.minute ?? 30, label: newAlarmLabel)
                             showAddAlarmSheet = false
+                        }
+                    }
+                }
+            }
+            .navigationViewStyle(.stack)
+        }
+        .sheet(isPresented: $showBodyProfileSheet) {
+            NavigationView {
+                Form {
+                    Section(header: Text("个人体能参数（用于手表校准 VO2max 与热量）")) {
+                        Stepper("身高：\(app.settings.bodyProfile.heightCm) cm", value: $app.settings.bodyProfile.heightCm, in: 120...220)
+                        Stepper("体重：\(String(format: "%.0f", app.settings.bodyProfile.weightKg)) kg", value: $app.settings.bodyProfile.weightKg, in: 30.0...160.0, step: 1.0)
+                        Stepper("出生年份：\(app.settings.bodyProfile.birthYear)", value: $app.settings.bodyProfile.birthYear, in: 1940...2018)
+                        Picker("性别", selection: $app.settings.bodyProfile.isMale) {
+                            Text("男").tag(true)
+                            Text("女").tag(false)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    Section(header: Text("心率安全阈值")) {
+                        Stepper("高心率预警：\(app.settings.highHeartRateAlertBPM) bpm", value: $app.settings.highHeartRateAlertBPM, in: 100...180, step: 5)
+                    }
+                }
+                .navigationTitle("体能档案与阈值")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { showBodyProfileSheet = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("保存并同步") {
+                            app.syncUserBodyProfile()
+                            app.syncHealthMonitors()
+                            showBodyProfileSheet = false
                         }
                     }
                 }
@@ -326,31 +370,62 @@ struct ControlWatchfaceTabView: View {
     }
 
     private var weatherPushCard: some View {
-        HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Open-Meteo 自动天气 · 免 API Key").font(.system(size: 11, weight: .semibold)).opacity(0.80)
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text("\(Int(app.weather.currentWeather.temperatureC.rounded()))°").font(.system(size: 27, weight: .heavy, design: .rounded))
-                    Text("\(app.weather.currentWeather.conditionText) · \(Int(app.weather.currentWeather.minTempC.rounded()))°/\(Int(app.weather.currentWeather.maxTempC.rounded()))°")
-                        .font(.system(size: 13.5, weight: .bold))
+        let w = app.weather.currentWeather
+        let hourNow = Double(Calendar.current.component(.hour, from: Date())) + Double(Calendar.current.component(.minute, from: Date())) / 60.0
+        let solarProgress = min(0.95, max(0.05, (hourNow - 6.3) / 12.2))
+
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(w.cityName)
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(.secondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("\(Int(w.temperatureC.rounded()))°")
+                            .font(.system(size: 32, weight: .light))
+                            .monospacedDigit()
+                        Text("\(w.conditionText) · \(Int(w.minTempC.rounded()))° / \(Int(w.maxTempC.rounded()))°")
+                            .font(.footnote.weight(.medium))
+                            .foregroundColor(.secondary)
+                    }
                 }
-                Text("\(app.weather.currentWeather.cityName) · 气压 \(Int(app.weather.currentWeather.pressureHPa.rounded())) hPa")
-                    .font(.system(size: 10.5)).opacity(0.82)
+                Spacer()
+                Button { app.refreshAndPushWeather() } label: {
+                    Text(app.weather.isFetching ? "拉取中…" : "推表")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(scheme == .dark ? .black : .white)
+                        .fixedSize()
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7)
+                        .background(Capsule().fill(scheme == .dark ? Color.white : Color(red: 0.08, green: 0.09, blue: 0.12)))
+                }
+                .buttonStyle(ApplePressButtonStyle())
+                .disabled(app.weather.isFetching)
             }
-            Spacer()
-            Button { app.refreshAndPushWeather() } label: {
-                Text(app.weather.isFetching ? "拉取中…" : "立即推表")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundColor(GlacierTheme.deepBlue)
-                    .fixedSize()
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 8)
-                    .background(Capsule().fill(Color.white.opacity(0.95)))
+
+            SolarDaylightArcView(
+                sunriseText: w.sunriseText ?? "06:18",
+                sunsetText: w.sunsetText ?? "18:42",
+                progress: solarProgress
+            )
+
+            HStack(spacing: 14) {
+                if let feels = w.apparentTempC {
+                    Text("体感 \(Int(feels.rounded()))°")
+                }
+                if let uv = w.uvIndexMax {
+                    Text(String(format: "UV %.0f", uv))
+                }
+                if let rain = w.precipProbability {
+                    Text("降水 \(rain)%")
+                }
+                Spacer()
+                Text("\(Int(w.pressureHPa.rounded())) hPa")
             }
-            .disabled(app.weather.isFetching)
+            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+            .foregroundColor(.secondary)
         }
-        .foregroundColor(GlacierTheme.skyCardTextColor(scheme))
-        .skyGlassCard(cornerRadius: 24, padding: 15)
+        .skyGlassCard(cornerRadius: 22, padding: 16)
     }
 
     private var sideButtonAndCalendarCard: some View {
@@ -376,16 +451,188 @@ struct ControlWatchfaceTabView: View {
             Divider()
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("同步 iPhone 日历日程").font(.system(size: 13, weight: .semibold))
-                    Text("推送未来 3 天日程提醒 · bleapi_calendar").font(.system(size: 10.5)).foregroundColor(.secondary)
+                    Text("同步 iPhone 真实日历（EventKit）").font(.system(size: 13, weight: .semibold))
+                    if let next = app.calendar.upcomingEvents.first {
+                        Text("下一条：\(next.formattedStart) \(next.title)（共 \(app.calendar.upcomingEvents.count) 条）")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(GlacierTheme.deepBlue)
+                            .lineLimit(1)
+                    } else {
+                        Text("\(app.calendar.statusText) · 推送未来 3 天日程提醒").font(.system(size: 10.5)).foregroundColor(.secondary)
+                    }
                 }
                 Spacer()
-                Button("立即同步") { app.syncCalendarToWatch() }
+                Button("读取并推表") { app.syncCalendarToWatch() }
                     .font(.system(size: 11.5, weight: .bold))
                     .foregroundColor(GlacierTheme.deepBlue)
                     .padding(.horizontal, 11)
                     .padding(.vertical, 6)
                     .background(Capsule().fill(GlacierTheme.accentBlue.opacity(0.14)))
+            }
+        }
+        .glacierCard()
+    }
+
+    private var transitGuardCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Label("锁屏转向导航 & 坐车防过站", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundColor(GlacierTheme.deepBlue)
+                Spacer()
+                Button(app.hasActiveTripOverlay ? "查看行程 ›" : "打开导航 ›") {
+                    app.showTransitSheet = true
+                }
+                .font(.system(size: 11.5, weight: .bold))
+                .foregroundColor(GlacierTheme.deepBlue)
+            }
+
+            if let nav = app.navigation.activeNav {
+                HStack(spacing: 8) {
+                    Image(systemName: nav.currentDirection.sfSymbol)
+                        .foregroundColor(GlacierTheme.mint)
+                    Text("\(nav.currentHeadline) · 去往「\(nav.destinationName)」")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(GlacierTheme.mint)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("结束") { app.stopTurnNavigation() }
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(GlacierTheme.heartRed)
+                }
+            } else if let ride = app.transit.activeRide {
+                HStack {
+                    Text("正在前往「\(ride.destinationName)」· \(app.transit.remainingText)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(GlacierTheme.mint)
+                    Spacer()
+                    Button("结束") { app.stopTransitRide() }
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(GlacierTheme.heartRed)
+                }
+            } else {
+                Text("手机锁屏放兜里，按 Apple 地图（高德数据）路线在路口震动手表提示「⬅️左转 / ➡️右转 / ⬆️直行」；也支持地铁倒计时与公交 GPS 围栏。")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        Button {
+                            app.showTransitSheet = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.turn.up.right").font(.system(size: 10.5))
+                                Text("搜目的地转向导航")
+                            }
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(GlacierTheme.accentBlue))
+                        }
+                        .buttonStyle(.plain)
+
+                        ForEach(app.transit.savedStops.prefix(3)) { stop in
+                            Button {
+                                app.startTransitGeofence(stop: stop)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: stop.hasCoordinate ? "location.fill" : "timer")
+                                        .font(.system(size: 10))
+                                    Text("\(stop.name) \(stop.hasCoordinate ? "围栏" : "\(stop.defaultMinutes)分")")
+                                }
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(GlacierTheme.deepBlue)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Capsule().fill(GlacierTheme.accentBlue.opacity(0.13)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .glacierCard()
+    }
+
+    private var smartRemindersCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("智能本地提醒（经 ANCS 震表）", systemImage: "bell.and.waves.left.and.right.fill")
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundColor(GlacierTheme.mint)
+                Spacer()
+                Button("测手表震动") {
+                    app.triggerTestANCSWatchNotification()
+                }
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(GlacierTheme.mint)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(GlacierTheme.mint.opacity(0.14)))
+            }
+
+            monitorToggleRow(
+                title: "手表异常断连防遗落提醒",
+                subtitle: "蓝牙意外断开时立即发时效性通知",
+                isOn: Binding(get: { app.settings.disconnectAlertEnabled }, set: { app.settings.disconnectAlertEnabled = $0; app.applySmartReminders() })
+            )
+            Divider()
+            monitorToggleRow(
+                title: "每晚就寝准备提醒 (\(String(format: "%02d:%02d", app.settings.bedtimeReminderHour, app.settings.bedtimeReminderMinute)))",
+                subtitle: "提前 30 分钟提醒放下手机，稳住就寝规律分",
+                isOn: Binding(get: { app.settings.bedtimeReminderEnabled }, set: { app.settings.bedtimeReminderEnabled = $0; app.applySmartReminders() })
+            )
+            if app.settings.bedtimeReminderEnabled {
+                HStack(spacing: 8) {
+                    Text("提醒时刻").font(.system(size: 11.5)).foregroundColor(.secondary)
+                    Spacer()
+                    ForEach([22 * 60 + 30, 23 * 60, 23 * 60 + 30, 0], id: \.self) { totalMin in
+                        let h = totalMin / 60
+                        let m = totalMin % 60
+                        let selected = app.settings.bedtimeReminderHour == h && app.settings.bedtimeReminderMinute == m
+                        Button(String(format: "%02d:%02d", h, m)) {
+                            app.settings.bedtimeReminderHour = h
+                            app.settings.bedtimeReminderMinute = m
+                            app.applySmartReminders()
+                        }
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .foregroundColor(selected ? .white : GlacierTheme.deepBlue)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(selected ? GlacierTheme.accentBlue : GlacierTheme.accentBlue.opacity(0.12)))
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            Divider()
+            monitorToggleRow(
+                title: "每日早安精力简报 (\(String(format: "%02d:%02d", app.settings.morningBriefHour, app.settings.morningBriefMinute)))",
+                subtitle: "推送昨日睡眠评分、身体电量与今日训练建议",
+                isOn: Binding(get: { app.settings.morningBriefEnabled }, set: { app.settings.morningBriefEnabled = $0; app.applySmartReminders() })
+            )
+            if app.settings.morningBriefEnabled {
+                HStack(spacing: 8) {
+                    Text("推送时刻").font(.system(size: 11.5)).foregroundColor(.secondary)
+                    Spacer()
+                    ForEach([7 * 60 + 30, 8 * 60, 8 * 60 + 30, 9 * 60], id: \.self) { totalMin in
+                        let h = totalMin / 60
+                        let m = totalMin % 60
+                        let selected = app.settings.morningBriefHour == h && app.settings.morningBriefMinute == m
+                        Button(String(format: "%02d:%02d", h, m)) {
+                            app.settings.morningBriefHour = h
+                            app.settings.morningBriefMinute = m
+                            app.applySmartReminders()
+                        }
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .foregroundColor(selected ? .white : GlacierTheme.deepBlue)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(selected ? GlacierTheme.accentBlue : GlacierTheme.accentBlue.opacity(0.12)))
+                        .buttonStyle(.plain)
+                    }
+                }
             }
         }
         .glacierCard()
@@ -423,6 +670,7 @@ struct ControlWatchfaceTabView: View {
                 .buttonStyle(.plain)
 
                 Button {
+                    _ = app.ble.retrieveSystemConnectedWatches()
                     app.showPairingSheet = true
                 } label: {
                     Text("充完重连")
@@ -460,6 +708,17 @@ struct ControlWatchfaceTabView: View {
                     Toggle("", isOn: Binding(get: { alarm.isEnabled }, set: { _ in app.toggleAlarm(alarm) }))
                         .labelsHidden()
                         .tint(GlacierTheme.accentBlue)
+                    Button {
+                        app.deleteAlarm(alarm)
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .frame(minWidth: 36, minHeight: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("删除闹钟 \(alarm.formattedTime)")
                 }
                 if alarm.id != app.alarms.last?.id { Divider() }
             }
@@ -497,12 +756,12 @@ struct ControlWatchfaceTabView: View {
             Divider()
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("体能档案（\(app.settings.bodyProfile.heightCm)cm · \(String(format: "%.0f", app.settings.bodyProfile.weightKg))kg）")
+                    Text("体能档案（\(app.settings.bodyProfile.heightCm)cm · \(String(format: "%.0f", app.settings.bodyProfile.weightKg))kg · 预警 \(app.settings.highHeartRateAlertBPM)）")
                         .font(.system(size: 13, weight: .semibold))
-                    Text("下发手表校准 VO2max 与热量消耗").font(.system(size: 10.5)).foregroundColor(.secondary)
+                    Text("轻点编辑并下发手表校准 VO2max 与热量消耗").font(.system(size: 10.5)).foregroundColor(.secondary)
                 }
                 Spacer()
-                Button("同步档案") { app.syncUserBodyProfile() }
+                Button("编辑档案") { showBodyProfileSheet = true }
                     .font(.system(size: 11.5, weight: .bold))
                     .foregroundColor(GlacierTheme.deepBlue)
                     .padding(.horizontal, 11)

@@ -22,31 +22,69 @@ struct ProtocolLabSheet: View {
                         .tint(GlacierTheme.okGreen)
                 }
 
-                Section(header: Text("BLE 原始 HEX 帧注入（真机联调用）")) {
+                Section(
+                    header: Text("K65 双通道实测与原始 HEX 帧注入"),
+                    footer: Text("已按实机 GATT 强制走 .withoutResponse 写入；支持在 0xFDAB (0003/0002) 与 0xFE95 (0051/0052) 之间实时切换目标通道，并完整记录每条回包所属通道与 HEX。")
+                ) {
+                    Picker("目标写入通道", selection: Binding(
+                        get: { app.ble.selectedWriteChannel },
+                        set: { app.ble.selectedWriteChannel = $0 }
+                    )) {
+                        ForEach(K65WriteChannel.allCases) { ch in
+                            let live = app.ble.availableWriteChannels.contains(ch)
+                            Text(live ? "● \(ch.displayName)" : ch.displayName)
+                                .tag(ch)
+                        }
+                    }
+                    .font(.system(size: 12.5))
+
+                    Button {
+                        app.ble.readSafeDeviceInfo()
+                    } label: {
+                        Label("安全只读：重读 180A / FDAB-0001 / FE95-0050", systemImage: "doc.text.magnifyingglass")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(GlacierTheme.mint)
+                    }
+
+                    Button {
+                        app.ble.initiateAuthHandshakeIfAvailable(channel: app.ble.selectedWriteChannel)
+                    } label: {
+                        Label("向 \(app.ble.selectedWriteChannel.shortLabel) 发起 miwear-auth 握手", systemImage: "key.radiowaves.forward.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(GlacierTheme.appleIndigo)
+                    }
+
                     TextField("输入十六进制载荷（例如 080210021a020801）", text: $rawHexInput)
                         .font(.system(size: 12.5, design: .monospaced))
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
 
                     Button {
-                        app.sendLabRawHex(rawHexInput)
+                        app.sendLabRawHex(rawHexInput, channel: app.ble.selectedWriteChannel)
                     } label: {
-                        Label("写入当前 BLE 特征通道", systemImage: "paperplane.fill")
+                        Label("写入 \(app.ble.selectedWriteChannel.shortLabel) (WNR)", systemImage: "paperplane.fill")
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundColor(GlacierTheme.deepBlue)
                     }
                 }
 
-                if !app.ble.discoveredServiceUUIDs.isEmpty {
-                    Section(header: Text("已枚举的真机 GATT Services")) {
-                        ForEach(app.ble.discoveredServiceUUIDs, id: \.self) { uuid in
-                            Text(uuid)
-                                .font(.system(size: 12, design: .monospaced))
+                if !app.ble.discoveredGATTDetails.isEmpty {
+                    Section(header: Text("已枚举的真机 GATT 表（共 \(app.ble.discoveredGATTDetails.count) 项）")) {
+                        ForEach(app.ble.discoveredGATTDetails, id: \.self) { row in
+                            Text(row)
+                                .font(.system(size: 11.5, design: .monospaced))
                         }
                     }
                 }
 
-                Section(header: Text("实时协议与 HealthKit 日志（共 \(app.logs.count) 条）")) {
+                Section(header: HStack {
+                    Text("实时协议与 HealthKit 日志（共 \(app.logs.count) 条）")
+                    Spacer()
+                    Button("复制全部") {
+                        app.copyAllLogsToClipboard()
+                    }
+                    .font(.system(size: 11.5, weight: .bold))
+                }) {
                     if app.logs.isEmpty {
                         Text("暂无日志").foregroundColor(.secondary)
                     } else {

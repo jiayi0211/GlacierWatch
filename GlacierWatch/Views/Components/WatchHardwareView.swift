@@ -1,5 +1,7 @@
 import SwiftUI
 
+/// CNC 精密拉丝铝合金 Redmi Watch 2 (`midr.watch.k65`) 硬件实体渲染
+/// 融入 Dinggao 瑞士机械精密光环 + 2.5D 曲面蓝宝石玻璃反光 + 右侧物理按键倒角
 struct WatchHardwareView: View {
     @Environment(\.colorScheme) private var scheme
     let style: WatchFaceStyle
@@ -13,67 +15,121 @@ struct WatchHardwareView: View {
     var body: some View {
         Button(action: onTap) {
             ZStack {
+                // Precision Horological 48-tick Halo Ring behind hardware
+                Canvas { context, size in
+                    let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                    let outerR = min(size.width, size.height) * 0.49
+                    let ticks = 48
+                    for i in 0..<ticks {
+                        let rad = Double(i) * (360.0 / Double(ticks)) * .pi / 180.0
+                        let isMajor = (i % 6 == 0)
+                        let len: CGFloat = isMajor ? 7.5 : 3.5
+                        let p1 = CGPoint(x: center.x + CGFloat(cos(rad)) * (outerR - len),
+                                         y: center.y + CGFloat(sin(rad)) * (outerR - len))
+                        let p2 = CGPoint(x: center.x + CGFloat(cos(rad)) * outerR,
+                                         y: center.y + CGFloat(sin(rad)) * outerR)
+                        var path = Path()
+                        path.move(to: p1)
+                        path.addLine(to: p2)
+                        let c = scheme == .dark
+                            ? Color.white.opacity(isMajor ? 0.18 : 0.07)
+                            : Color.black.opacity(isMajor ? 0.14 : 0.055)
+                        context.stroke(path, with: .color(c), style: StrokeStyle(lineWidth: isMajor ? 1.0 : 0.65, lineCap: .round))
+                    }
+                }
+                .frame(width: 176, height: 176)
+
+                // Subtle Optical Sapphire Studio Backlight
                 Circle()
                     .fill(
                         RadialGradient(
-                            colors: [GlacierTheme.accentBlue.opacity(0.26), .clear],
+                            colors: [GlacierTheme.opticalBlue.opacity(scheme == .dark ? 0.18 : 0.08), .clear],
                             center: .center,
-                            startRadius: 8,
-                            endRadius: 84
+                            startRadius: 12,
+                            endRadius: 86
                         )
                     )
-                    .frame(width: 164, height: 164)
+                    .frame(width: 172, height: 172)
 
-                VStack(spacing: -10) {
+                VStack(spacing: -11) {
                     strapView(isTop: true)
 
                     ZStack(alignment: .trailing) {
-                        // Metallic Bezel
-                        RoundedRectangle(cornerRadius: 30, style: .continuous)
+                        // CNC Machined Outer Chassis
+                        RoundedRectangle(cornerRadius: 28, style: .continuous)
                             .fill(
                                 LinearGradient(
                                     colors: scheme == .dark
-                                        ? [Color(red: 0.30, green: 0.36, blue: 0.48), Color(red: 0.16, green: 0.21, blue: 0.30)]
-                                        : [Color(red: 0.96, green: 0.97, blue: 1.00), Color(red: 0.78, green: 0.83, blue: 0.91), Color(red: 0.58, green: 0.64, blue: 0.74)],
+                                        ? [Color(red: 0.28, green: 0.31, blue: 0.38), Color(red: 0.13, green: 0.15, blue: 0.20), Color(red: 0.21, green: 0.24, blue: 0.30)]
+                                        : [Color(red: 0.94, green: 0.95, blue: 0.97), Color(red: 0.78, green: 0.81, blue: 0.86), Color(red: 0.65, green: 0.69, blue: 0.75)],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 )
                             )
-                            .frame(width: 124, height: 150)
+                            .frame(width: 118, height: 144)
                             .overlay(
-                                RoundedRectangle(cornerRadius: 30, style: .continuous)
-                                    .stroke(Color.white.opacity(scheme == .dark ? 0.20 : 0.85), lineWidth: 1.2)
+                                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                                    .stroke(
+                                        LinearGradient(
+                                            colors: [Color.white.opacity(scheme == .dark ? 0.38 : 0.95), Color.black.opacity(0.22)],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        ),
+                                        lineWidth: 1.1
+                                    )
                             )
-                            .shadow(color: Color(red: 0.11, green: 0.22, blue: 0.43).opacity(scheme == .dark ? 0.50 : 0.22), radius: 18, x: 0, y: 12)
+                            .shadow(color: Color.black.opacity(scheme == .dark ? 0.65 : 0.18), radius: 18, x: 0, y: 12)
 
-                        // Right-side flat button
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        // Inner Deep Black Glass Gasket
+                        RoundedRectangle(cornerRadius: 25, style: .continuous)
+                            .fill(Color(red: 0.03, green: 0.035, blue: 0.045))
+                            .frame(width: 112, height: 138)
+                            .frame(width: 118, height: 144)
+
+                        // Machined Right-Side Flat Tactile Button (K65 signature)
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                             .fill(
                                 LinearGradient(
-                                    colors: [Color(white: 0.92), Color(white: 0.62)],
+                                    colors: scheme == .dark
+                                        ? [Color(white: 0.45), Color(white: 0.22), Color(white: 0.34)]
+                                        : [Color(white: 0.95), Color(white: 0.66), Color(white: 0.78)],
                                     startPoint: .top,
                                     endPoint: .bottom
                                 )
                             )
-                            .frame(width: 4, height: 30)
-                            .offset(x: 4, y: -4)
+                            .frame(width: 3.5, height: 28)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                    .stroke(Color.black.opacity(0.18), lineWidth: 0.4)
+                            )
+                            .offset(x: 3.5, y: 0)
 
-                        // Live AMOLED Screen
-                        WatchAMOLEDFaceView(
-                            style: style,
-                            batteryPercent: batteryPercent,
-                            heartRate: heartRate,
-                            steps: steps,
-                            weatherText: weatherText,
-                            sleepDurationText: sleepDurationText
-                        )
-                        .frame(width: 112, height: 138)
-                        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                        // Live AMOLED 320x360 Precision Face + 2.5D Sapphire Specular Reflection
+                        ZStack {
+                            WatchAMOLEDFaceView(
+                                style: style,
+                                batteryPercent: batteryPercent,
+                                heartRate: heartRate,
+                                steps: steps,
+                                weatherText: weatherText,
+                                sleepDurationText: sleepDurationText
+                            )
+
+                            // Subtle 2.5D curved glass diagonal specular reflection
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.16), Color.white.opacity(0.02), Color.clear, Color.white.opacity(0.05)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                            .allowsHitTesting(false)
+                        }
+                        .frame(width: 104, height: 128)
+                        .clipShape(RoundedRectangle(cornerRadius: 21, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 21, style: .continuous)
+                                .stroke(Color.white.opacity(0.11), lineWidth: 0.7)
                         )
-                        .frame(width: 124, height: 150)
+                        .frame(width: 118, height: 144)
                     }
                     .zIndex(2)
 
@@ -81,24 +137,28 @@ struct WatchHardwareView: View {
                 }
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ApplePressButtonStyle())
         .accessibilityLabel("Redmi Watch 2 当前表盘：\(style.displayName)，轻点切换表盘")
     }
 
     private func strapView(isTop: Bool) -> some View {
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
+        RoundedRectangle(cornerRadius: 11, style: .continuous)
             .fill(
                 LinearGradient(
                     colors: scheme == .dark
-                        ? [Color(red: 0.12, green: 0.16, blue: 0.24), Color(red: 0.20, green: 0.25, blue: 0.35), Color(red: 0.10, green: 0.14, blue: 0.20)]
-                        : [Color(red: 0.81, green: 0.85, blue: 0.91), Color(red: 0.92, green: 0.94, blue: 0.98), Color(red: 0.74, green: 0.79, blue: 0.87)],
+                        ? [Color(red: 0.08, green: 0.09, blue: 0.12), Color(red: 0.15, green: 0.17, blue: 0.21), Color(red: 0.07, green: 0.08, blue: 0.11)]
+                        : [Color(red: 0.80, green: 0.82, blue: 0.86), Color(red: 0.90, green: 0.91, blue: 0.94), Color(red: 0.75, green: 0.78, blue: 0.82)],
                     startPoint: .leading,
                     endPoint: .trailing
                 )
             )
-            .frame(width: 68, height: 50)
-            .rotation3DEffect(.degrees(isTop ? 10 : -10), axis: (x: 1, y: 0, z: 0))
-            .shadow(color: Color.black.opacity(0.08), radius: 6, x: 0, y: isTop ? -2 : 4)
+            .frame(width: 60, height: 42)
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(Color.white.opacity(scheme == .dark ? 0.07 : 0.45), lineWidth: 0.6)
+            )
+            .rotation3DEffect(.degrees(isTop ? 12 : -12), axis: (x: 1, y: 0, z: 0))
+            .shadow(color: Color.black.opacity(scheme == .dark ? 0.35 : 0.08), radius: 5, x: 0, y: isTop ? -2 : 4)
     }
 }
 
@@ -110,150 +170,156 @@ struct WatchAMOLEDFaceView: View {
     let weatherText: String
     let sleepDurationText: String
 
-    private var currentTimeText: String {
+    private static let timeFormatter: DateFormatter = {
         let fmt = DateFormatter()
         fmt.dateFormat = "HH:mm"
-        return fmt.string(from: Date())
-    }
+        return fmt
+    }()
 
-    private var currentDateText: String {
+    private static let dateFormatter: DateFormatter = {
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "zh_CN")
-        fmt.dateFormat = "M月d日 E"
-        return fmt.string(from: Date())
-    }
+        fmt.dateFormat = "MM.dd EEE"
+        return fmt
+    }()
 
     var body: some View {
-        ZStack {
-            backgroundGradient
+        TimelineView(.everyMinute) { context in
+            let now = context.date
+            ZStack {
+                Color(red: 0.025, green: 0.029, blue: 0.039)
 
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text(weatherText)
-                    Spacer()
-                    Text("\(batteryPercent)%")
+                // Hairline outer bezel tick accent inside AMOLED
+                if style == .glacier || style == .classic {
+                    RadialGradient(
+                        colors: [GlacierTheme.opticalBlue.opacity(0.20), Color.clear],
+                        center: .top,
+                        startRadius: 2,
+                        endRadius: 85
+                    )
                 }
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundColor(Color(red: 0.58, green: 0.77, blue: 0.99))
 
-                Spacer(minLength: 4)
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Text(weatherText)
+                        Spacer()
+                        Text("\(batteryPercent)%")
+                            .foregroundColor(GlacierTheme.opticalCyan)
+                    }
+                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.68))
 
-                centerFaceContent
+                    Spacer(minLength: 4)
 
-                Spacer(minLength: 4)
+                    centerFaceContent(now: now)
 
-                HStack {
-                    Text("♥ \(heartRate)")
-                    Spacer()
-                    Text("\(steps)")
+                    Spacer(minLength: 4)
+
+                    HStack {
+                        Text("HR \(heartRate)")
+                        Spacer()
+                        Text("\(steps)")
+                    }
+                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.75))
+                    .padding(.top, 5)
+                    .overlay(
+                        Rectangle()
+                            .fill(Color.white.opacity(0.14))
+                            .frame(height: 0.5),
+                        alignment: .top
+                    )
                 }
-                .font(.system(size: 9, weight: .medium, design: .rounded))
-                .foregroundColor(.white.opacity(0.84))
-                .padding(.top, 5)
-                .overlay(
-                    Rectangle()
-                        .fill(Color.white.opacity(0.12))
-                        .frame(height: 0.5),
-                    alignment: .top
-                )
+                .padding(.horizontal, 9)
+                .padding(.vertical, 9)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 10)
         }
     }
 
     @ViewBuilder
-    private var backgroundGradient: some View {
-        switch style {
-        case .glacier:
-            RadialGradient(
-                colors: [GlacierTheme.accentBlue, Color(red: 0.06, green: 0.13, blue: 0.26), Color(red: 0.03, green: 0.04, blue: 0.08)],
-                center: .topTrailing,
-                startRadius: 4,
-                endRadius: 110
-            )
-        case .modular:
-            LinearGradient(
-                colors: [Color(red: 0.05, green: 0.07, blue: 0.14), Color(red: 0.02, green: 0.03, blue: 0.06)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        case .classic:
-            RadialGradient(
-                colors: [Color(red: 0.12, green: 0.18, blue: 0.30), Color(red: 0.03, green: 0.05, blue: 0.10)],
-                center: .center,
-                startRadius: 5,
-                endRadius: 85
-            )
-        case .rings:
-            RadialGradient(
-                colors: [Color(red: 0.09, green: 0.16, blue: 0.29), Color(red: 0.02, green: 0.04, blue: 0.07)],
-                center: .center,
-                startRadius: 4,
-                endRadius: 80
-            )
-        }
-    }
+    private func centerFaceContent(now: Date) -> some View {
+        let timeText = Self.timeFormatter.string(from: now)
+        let dateText = Self.dateFormatter.string(from: now)
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: now)
+        let hourDeg = Double((comps.hour ?? 10) % 12) * 30.0 + Double(comps.minute ?? 0) * 0.5
+        let minuteDeg = Double(comps.minute ?? 10) * 6.0
 
-    @ViewBuilder
-    private var centerFaceContent: some View {
         switch style {
         case .glacier:
             VStack(alignment: .leading, spacing: 2) {
-                Text(currentTimeText)
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                Text(timeText)
+                    .font(.system(size: 28, weight: .light, design: .default))
+                    .monospacedDigit()
                     .foregroundColor(.white)
                     .minimumScaleFactor(0.8)
-                Text(currentDateText)
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundColor(.white.opacity(0.75))
+                Text(dateText.uppercased())
+                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                    .tracking(0.8)
+                    .foregroundColor(GlacierTheme.opticalCyan.opacity(0.88))
             }
 
         case .modular:
             VStack(alignment: .leading, spacing: 3) {
-                Text(currentTimeText)
-                    .font(.system(size: 27, weight: .bold, design: .rounded))
-                    .foregroundColor(GlacierTheme.stageCore)
-                Text("睡眠 \(sleepDurationText)")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundColor(GlacierTheme.stageREM)
+                Text(timeText)
+                    .font(.system(size: 25, weight: .medium, design: .monospaced))
+                    .foregroundColor(.white)
+                HStack(spacing: 4) {
+                    Rectangle().fill(GlacierTheme.opticalCyan).frame(width: 2, height: 9)
+                    Text("SLEEP \(sleepDurationText)")
+                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.76))
+                }
             }
 
         case .classic:
             ZStack {
-                Circle()
-                    .stroke(Color.white.opacity(0.28), lineWidth: 1.5)
-                    .frame(width: 58, height: 58)
+                // Swiss Chronometer mini ticks
+                Canvas { context, size in
+                    let c = CGPoint(x: size.width / 2, y: size.height / 2)
+                    let r = min(size.width, size.height) * 0.48
+                    for i in 0..<24 {
+                        let a = Double(i) * 15.0 * .pi / 180.0
+                        let major = (i % 6 == 0)
+                        var p = Path()
+                        p.move(to: CGPoint(x: c.x + CGFloat(cos(a)) * (r - (major ? 4.5 : 2.2)),
+                                           y: c.y + CGFloat(sin(a)) * (r - (major ? 4.5 : 2.2))))
+                        p.addLine(to: CGPoint(x: c.x + CGFloat(cos(a)) * r,
+                                              y: c.y + CGFloat(sin(a)) * r))
+                        context.stroke(p, with: .color(.white.opacity(major ? 0.72 : 0.25)), lineWidth: major ? 1.1 : 0.6)
+                    }
+                }
+                .frame(width: 60, height: 60)
+
                 Rectangle()
                     .fill(.white)
-                    .frame(width: 2.4, height: 17)
-                    .offset(y: -8)
-                    .rotationEffect(.degrees(-28))
+                    .frame(width: 1.8, height: 15)
+                    .offset(y: -7.5)
+                    .rotationEffect(.degrees(hourDeg))
                 Rectangle()
-                    .fill(GlacierTheme.stageCore)
-                    .frame(width: 2, height: 22)
-                    .offset(y: -10)
-                    .rotationEffect(.degrees(104))
+                    .fill(GlacierTheme.opticalCyan)
+                    .frame(width: 1.3, height: 22)
+                    .offset(y: -11)
+                    .rotationEffect(.degrees(minuteDeg))
                 Circle()
                     .fill(.white)
-                    .frame(width: 5, height: 5)
+                    .frame(width: 4, height: 4)
             }
             .frame(maxWidth: .infinity)
 
         case .rings:
             HStack(spacing: 6) {
                 ZStack {
-                    Circle().trim(from: 0, to: 0.78).stroke(GlacierTheme.heartRed, style: StrokeStyle(lineWidth: 3.5, lineCap: .round)).frame(width: 40, height: 40).rotationEffect(.degrees(-90))
-                    Circle().trim(from: 0, to: 0.88).stroke(GlacierTheme.okGreen, style: StrokeStyle(lineWidth: 3.5, lineCap: .round)).frame(width: 29, height: 29).rotationEffect(.degrees(-90))
-                    Circle().trim(from: 0, to: 0.68).stroke(GlacierTheme.stageREM, style: StrokeStyle(lineWidth: 3.5, lineCap: .round)).frame(width: 18, height: 18).rotationEffect(.degrees(-90))
+                    Circle().trim(from: 0, to: 0.78).stroke(GlacierTheme.opticalBlue, style: StrokeStyle(lineWidth: 3.0, lineCap: .round)).frame(width: 38, height: 38).rotationEffect(.degrees(-90))
+                    Circle().trim(from: 0, to: 0.88).stroke(GlacierTheme.opticalCyan, style: StrokeStyle(lineWidth: 3.0, lineCap: .round)).frame(width: 28, height: 28).rotationEffect(.degrees(-90))
+                    Circle().trim(from: 0, to: 0.68).stroke(Color.white.opacity(0.85), style: StrokeStyle(lineWidth: 3.0, lineCap: .round)).frame(width: 18, height: 18).rotationEffect(.degrees(-90))
                 }
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text(currentTimeText)
-                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                    Text(timeText)
+                        .font(.system(size: 14, weight: .medium, design: .monospaced))
                         .foregroundColor(.white)
-                    Text("三环达标")
-                        .font(.system(size: 8.5, weight: .medium))
-                        .foregroundColor(Color(red: 0.58, green: 0.77, blue: 0.99))
+                    Text("SYNC OK")
+                        .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(GlacierTheme.opticalCyan)
                 }
             }
         }

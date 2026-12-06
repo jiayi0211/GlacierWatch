@@ -2,7 +2,9 @@ import Foundation
 import Security
 
 enum KeychainStore {
-    private static let service = "com.glacierwatch.k65.companion"
+    private static var service: String {
+        Bundle.main.bundleIdentifier ?? "com.glacierwatch.k65.companion"
+    }
     private static let authKeyAccount = "miwear_auth_key_hex"
 
     static func saveAuthKey(_ hex: String) -> Bool {

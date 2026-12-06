@@ -1,10 +1,35 @@
 import Foundation
+import Combine
 import HealthKit
+
+/// 从 Apple 健康真实回读到的历史汇总包（装机即驱动身体电量、恢复度、7日/28日训练负荷与睡眠图）
+struct HealthKitHistoryBundle {
+    var todaySteps: Int?
+    var todayActiveCalories: Int?
+    var todayDistanceKm: Double?
+    var latestHeartRate: Int?
+    var recentHeartRates: [Int] = []
+    var latestRestingHR: Int?
+    var baseline28RestingHR: Double?
+    var latestSpO2: Int?
+    var minSpO2: Int?
+    var maxSpO2: Int?
+    var latestHRVMs: Double?
+    var baseline28HRVMs: Double?
+    var latestVO2Max: Double?
+    var latestRespRate: Double?
+    var sleepNight: SleepNightSummary?
+    var daily7ActiveLoads: [Double] = []
+    var chronic28ActiveLoad: Double?
+    var latestWorkout: WorkoutSummary?
+    var matchedMetricsCount: Int = 0
+}
 
 final class HealthKitManager: ObservableObject {
     @Published var isAuthorized: Bool = false
     @Published var statusText: String = "待授权 Apple 健康"
     @Published var lastCommittedAt: Date?
+    @Published var lastReadAt: Date?
 
     private let store = HKHealthStore()
 
@@ -289,6 +314,366 @@ final class HealthKitManager: ObservableObject {
                     cont.resume(throwing: NSError(domain: "GlacierWatch.HealthKit", code: 4, userInfo: [NSLocalizedDescriptionKey: "Apple 健康写入未成功"]))
                 } else { cont.resume(returning: ()) }
             }
+        }
+    }
+
+    // MARK: - Bidirectional Apple Health Historical Read (7d / 28d Real Baselines)
+
+    /// 从 iPhone 本地 Apple 健康真实回读睡眠、心率、静息心率、HRV、血氧、VO2max、步数、运动与 28 日训练负荷
+    func fetchRealHealthHistory() async throws -> HealthKitHistoryBundle {
+        try await ensureAuthorized()
+
+        let now = Date()
+        let cal = Calendar.current
+        let dayStart = cal.startOfDay(for: now)
+        let days7Ago = cal.date(byAdding: .day, value: -6, to: dayStart) ?? now.addingTimeInterval(-86400 * 7)
+        let days28Ago = cal.date(byAdding: .day, value: -27, to: dayStart) ?? now.addingTimeInterval(-86400 * 28)
+        let bpmUnit = HKUnit.count().unitDivided(by: .minute())
+
+        var bundle = HealthKitHistoryBundle()
+
+        // 1. 今日步数、活动热量、步行/跑步距离
+        if let steps = await fetchCumulativeSum(.stepCount, unit: .count(), start: dayStart, end: now), steps > 0 {
+            bundle.todaySteps = Int(steps.rounded())
+            bundle.matchedMetricsCount += 1
+        }
+        if let kcal = await fetchCumulativeSum(.activeEnergyBurned, unit: .kilocalorie(), start: dayStart, end: now), kcal > 0 {
+            bundle.todayActiveCalories = Int(kcal.rounded())
+            bundle.matchedMetricsCount += 1
+        }
+        if let distMeters = await fetchCumulativeSum(.distanceWalkingRunning, unit: .meter(), start: dayStart, end: now), distMeters > 0 {
+            bundle.todayDistanceKm = (distMeters / 1000.0 * 10.0).rounded() / 10.0
+            bundle.matchedMetricsCount += 1
+        }
+
+        // 2. 近期心率（最近 12 条）
+        let hrSamples = await fetchQuantitySamples(.heartRate, start: cal.date(byAdding: .hour, value: -24, to: now) ?? dayStart, end: now, limit: 12)
+        if !hrSamples.isEmpty {
+            let values = hrSamples.reversed().map { Int($0.quantity.doubleValue(for: bpmUnit).rounded()) }
+            bundle.recentHeartRates = values
+            bundle.latestHeartRate = values.last
+            bundle.matchedMetricsCount += 1
+        }
+
+        // 3. 28 天静息心率与个人常态基线
+        let rhrSamples = await fetchQuantitySamples(.restingHeartRate, start: days28Ago, end: now, limit: 30)
+        if !rhrSamples.isEmpty {
+            let vals = rhrSamples.map { $0.quantity.doubleValue(for: bpmUnit) }
+            bundle.latestRestingHR = Int((vals.first ?? 60).rounded())
+            bundle.baseline28RestingHR = vals.reduce(0, +) / Double(vals.count)
+            bundle.matchedMetricsCount += 1
+        }
+
+        // 4. 28 天 HRV (SDNN) 与个人恢复基线
+        let hrvSamples = await fetchQuantitySamples(.heartRateVariabilitySDNN, start: days28Ago, end: now, limit: 60)
+        if !hrvSamples.isEmpty {
+            let msUnit = HKUnit.secondUnit(with: .milli)
+            let vals = hrvSamples.map { $0.quantity.doubleValue(for: msUnit) }
+            bundle.latestHRVMs = vals.first
+            bundle.baseline28HRVMs = vals.reduce(0, +) / Double(vals.count)
+            bundle.matchedMetricsCount += 1
+        }
+
+        // 5. 近期血氧 SpO2
+        let spo2Samples = await fetchQuantitySamples(.oxygenSaturation, start: days7Ago, end: now, limit: 30)
+        if !spo2Samples.isEmpty {
+            let percents = spo2Samples.map { Int(($0.quantity.doubleValue(for: .percent()) * 100.0).rounded()) }
+                .filter { $0 >= 70 && $0 <= 100 }
+            if let latest = percents.first {
+                bundle.latestSpO2 = latest
+                bundle.minSpO2 = percents.min()
+                bundle.maxSpO2 = percents.max()
+                bundle.matchedMetricsCount += 1
+            }
+        }
+
+        // 6. 最新 VO2max 与睡眠呼吸频率
+        let vo2Samples = await fetchQuantitySamples(.vo2Max, start: days28Ago, end: now, limit: 5)
+        if let firstVO2 = vo2Samples.first {
+            let vo2Unit = HKUnit.literUnit(with: .milli)
+                .unitDivided(by: HKUnit.gramUnit(with: .kilo).unitMultiplied(by: .minute()))
+            bundle.latestVO2Max = (firstVO2.quantity.doubleValue(for: vo2Unit) * 10.0).rounded() / 10.0
+            bundle.matchedMetricsCount += 1
+        }
+
+        let respSamples = await fetchQuantitySamples(.respiratoryRate, start: days7Ago, end: now, limit: 24)
+        if !respSamples.isEmpty {
+            let vals = respSamples.map { $0.quantity.doubleValue(for: bpmUnit) }
+            bundle.latestRespRate = vals.reduce(0, +) / Double(vals.count)
+            bundle.matchedMetricsCount += 1
+        }
+
+        // 7. 28 天每日活动热量集合 -> 驱动真实 watchOS 26 训练负荷 (7日 vs 28日)
+        let daily28Cals = await fetchDailySums(.activeEnergyBurned, unit: .kilocalorie(), startDay: days28Ago, endDate: now)
+        if daily28Cals.contains(where: { $0 > 0 }) {
+            // 换算成负荷点数（活动热量 * 0.22，直观对应 0-150 负荷刻度）
+            let loads = daily28Cals.map { ($0 * 0.22).rounded() }
+            let last7 = Array(loads.suffix(7))
+            if last7.count == 7 {
+                bundle.daily7ActiveLoads = last7
+            }
+            let activeDays = loads.filter { $0 > 0 }
+            if !activeDays.isEmpty {
+                bundle.chronic28ActiveLoad = activeDays.reduce(0, +) / Double(activeDays.count)
+                bundle.matchedMetricsCount += 1
+            }
+        }
+
+        // 8. 最近一次真实运动记录
+        if let workout = await fetchLatestWorkout(since: days28Ago) {
+            bundle.latestWorkout = workout
+            bundle.matchedMetricsCount += 1
+        }
+
+        // 9. 最近 7 天真实睡眠分期 + 昨晚睡眠评分重构
+        if let realNight = await fetchLatestSleepNight(days7Start: days7Ago, now: now, fallbackSpO2: bundle.latestSpO2 ?? 98, fallbackResp: bundle.latestRespRate ?? 14.5, fallbackHR: bundle.latestRestingHR ?? 60) {
+            bundle.sleepNight = realNight
+            bundle.matchedMetricsCount += 1
+        }
+
+        let count = bundle.matchedMetricsCount
+        await MainActor.run {
+            self.lastReadAt = Date()
+            self.statusText = count > 0 ? "已从 Apple 健康读取 \(count) 项真实记录" : "Apple 健康暂无历史样本"
+        }
+        return bundle
+    }
+
+    private func fetchCumulativeSum(_ id: HKQuantityTypeIdentifier, unit: HKUnit, start: Date, end: Date) async -> Double? {
+        guard let qType = HKObjectType.quantityType(forIdentifier: id) else { return nil }
+        let pred = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+        return await withCheckedContinuation { cont in
+            let query = HKStatisticsQuery(quantityType: qType, quantitySamplePredicate: pred, options: .cumulativeSum) { _, stats, _ in
+                cont.resume(returning: stats?.sumQuantity()?.doubleValue(for: unit))
+            }
+            store.execute(query)
+        }
+    }
+
+    private func fetchQuantitySamples(_ id: HKQuantityTypeIdentifier, start: Date, end: Date, limit: Int) async -> [HKQuantitySample] {
+        guard let qType = HKObjectType.quantityType(forIdentifier: id) else { return [] }
+        let pred = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
+        let sort = NSSortDescriptor(key: HKSampleSortIdentifierEndDate, ascending: false)
+        return await withCheckedContinuation { cont in
+            let query = HKSampleQuery(sampleType: qType, predicate: pred, limit: limit, sortDescriptors: [sort]) { _, samples, _ in
+                cont.resume(returning: (samples as? [HKQuantitySample]) ?? [])
+            }
+            store.execute(query)
+        }
+    }
+
+    private func fetchDailySums(_ id: HKQuantityTypeIdentifier, unit: HKUnit, startDay: Date, endDate: Date) async -> [Double] {
+        guard let qType = HKObjectType.quantityType(forIdentifier: id) else { return [] }
+        let pred = HKQuery.predicateForSamples(withStart: startDay, end: endDate, options: .strictStartDate)
+        var interval = DateComponents()
+        interval.day = 1
+        return await withCheckedContinuation { cont in
+            let query = HKStatisticsCollectionQuery(
+                quantityType: qType,
+                quantitySamplePredicate: pred,
+                options: .cumulativeSum,
+                anchorDate: startDay,
+                intervalComponents: interval
+            )
+            query.initialResultsHandler = { _, collection, _ in
+                guard let collection else {
+                    cont.resume(returning: [])
+                    return
+                }
+                var result: [Double] = []
+                collection.enumerateStatistics(from: startDay, to: endDate) { stats, _ in
+                    result.append(stats.sumQuantity()?.doubleValue(for: unit) ?? 0)
+                }
+                cont.resume(returning: result)
+            }
+            store.execute(query)
+        }
+    }
+
+    private func fetchLatestWorkout(since start: Date) async -> WorkoutSummary? {
+        let pred = HKQuery.predicateForSamples(withStart: start, end: Date(), options: [])
+        let sort = NSSortDescriptor(key: HKSampleSortIdentifierEndDate, ascending: false)
+        let workouts: [HKWorkout] = await withCheckedContinuation { cont in
+            let query = HKSampleQuery(sampleType: HKObjectType.workoutType(), predicate: pred, limit: 1, sortDescriptors: [sort]) { _, samples, _ in
+                cont.resume(returning: (samples as? [HKWorkout]) ?? [])
+            }
+            store.execute(query)
+        }
+        guard let w = workouts.first else { return nil }
+        let dist = w.totalDistance?.doubleValue(for: .meter()) ?? 0
+        var kcal: Double = 0
+        if #available(iOS 16.0, *), let eType = HKObjectType.quantityType(forIdentifier: .activeEnergyBurned) {
+            kcal = w.statistics(for: eType)?.sumQuantity()?.doubleValue(for: .kilocalorie()) ?? 0
+        }
+        if kcal <= 0 {
+            kcal = w.totalEnergyBurned?.doubleValue(for: .kilocalorie()) ?? 0
+        }
+        return WorkoutSummary(
+            title: Self.chineseWorkoutName(w.workoutActivityType),
+            start: w.startDate,
+            end: w.endDate,
+            distanceMeters: dist,
+            activeCalories: kcal
+        )
+    }
+
+    private func fetchLatestSleepNight(
+        days7Start: Date,
+        now: Date,
+        fallbackSpO2: Int,
+        fallbackResp: Double,
+        fallbackHR: Int
+    ) async -> SleepNightSummary? {
+        guard let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return nil }
+        let pred = HKQuery.predicateForSamples(withStart: days7Start, end: now, options: [])
+        let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)
+
+        let rawSamples: [HKCategorySample] = await withCheckedContinuation { cont in
+            let query = HKSampleQuery(sampleType: sleepType, predicate: pred, limit: HKObjectQueryNoLimit, sortDescriptors: [sort]) { _, samples, _ in
+                cont.resume(returning: (samples as? [HKCategorySample]) ?? [])
+            }
+            store.execute(query)
+        }
+
+        // 将 HealthKit 睡眠样本转换为四分期片段（跳过 inBed 避免重叠重复计分）
+        var allSegments: [SleepSegment] = []
+        for s in rawSamples where s.endDate > s.startDate {
+            guard let stage = Self.mapSleepStage(s.value) else { continue }
+            allSegments.append(SleepSegment(stage: stage, start: s.startDate, end: s.endDate))
+        }
+        guard !allSegments.isEmpty else { return nil }
+
+        // 按醒来日期聚类最近 7 天每日睡眠小时，并切出最近一整晚连续睡眠片段（间隔 <= 3 小时视为同一夜）
+        let cal = Calendar.current
+        var minutesByDay: [Date: Int] = [:]
+        for seg in allSegments where seg.stage != .awake {
+            let day = cal.startOfDay(for: seg.end)
+            minutesByDay[day, default: 0] += seg.durationMinutes
+        }
+
+        var latestNightSegments: [SleepSegment] = []
+        if let lastSeg = allSegments.last {
+            latestNightSegments.append(lastSeg)
+            var earliestStart = lastSeg.start
+            for seg in allSegments.dropLast().reversed() {
+                if earliestStart.timeIntervalSince(seg.end) <= 3 * 3600 {
+                    latestNightSegments.insert(seg, at: 0)
+                    earliestStart = min(earliestStart, seg.start)
+                } else {
+                    break
+                }
+            }
+        }
+        guard !latestNightSegments.isEmpty else { return nil }
+
+        let bedTime = latestNightSegments.first?.start ?? now
+        let wakeTime = latestNightSegments.last?.end ?? now
+        let totalAsleep = latestNightSegments.filter { $0.stage != .awake }.reduce(0) { $0 + $1.durationMinutes }
+        let awakeMins = latestNightSegments.filter { $0.stage == .awake }.reduce(0) { $0 + $1.durationMinutes }
+        let interruptions = latestNightSegments.filter { $0.stage == .awake }.count
+
+        // 动态计算 Apple Health 风格三段睡眠评分（时长 50 + 就寝 30 + 中断 20）
+        let durationScore = min(50, max(10, Int((Double(totalAsleep) / 450.0 * 50.0).rounded())))
+        let bedHour = cal.component(.hour, from: bedTime)
+        let bedtimeScore = (bedHour >= 22 || bedHour == 0) ? 28 : (bedHour == 1 ? 22 : 16)
+        let interruptionScore = max(6, 20 - interruptions * 2 - (awakeMins > 30 ? 4 : 0))
+        let totalScore = min(99, max(35, durationScore + bedtimeScore + interruptionScore))
+        let grade = totalScore >= 85 ? "高" : (totalScore >= 70 ? "良好" : "偏低")
+        let commentary = totalScore >= 85
+            ? "基于 Apple 健康真实睡眠记录，昨晚睡眠结构连续，获得了 \(totalScore) 分。"
+            : "基于 Apple 健康真实睡眠记录，总睡眠 \(SleepNightSummary.formatChineseMinutes(totalAsleep))，建议今晚提前半小时入睡。"
+
+        // 生成过去 7 天真实柱状图
+        let weekdayNames = ["日", "一", "二", "三", "四", "五", "六"]
+        let todayStart = cal.startOfDay(for: now)
+        var weeklyBars: [WeeklySleepBar] = []
+        for offset in (-6...0) {
+            let day = cal.date(byAdding: .day, value: offset, to: todayStart) ?? todayStart
+            let wdIdx = max(0, min(6, cal.component(.weekday, from: day) - 1))
+            let hrs = Double(minutesByDay[day] ?? 0) / 60.0
+            weeklyBars.append(WeeklySleepBar(id: offset + 6, weekdayLabel: weekdayNames[wdIdx], hours: (hrs * 10.0).rounded() / 10.0))
+        }
+
+        let hhmm = DateFormatter()
+        hhmm.dateFormat = "HH:mm"
+        let bedText = hhmm.string(from: bedTime)
+
+        // 构造睡眠期呼吸与心率胶囊区间（基于真实回读均值）
+        let respBuckets = (0..<10).map { i in
+            let delta = Double((i % 3) - 1) * 0.8
+            return RangeBucket(id: i, minVal: max(10, fallbackResp - 1.2 + delta), maxVal: min(22, fallbackResp + 1.4 + delta))
+        }
+        let hrBuckets = (0..<10).map { i in
+            let delta = Double((i % 4) - 1) * 2.0
+            return RangeBucket(id: i, minVal: max(45, Double(fallbackHR) - 4 + delta), maxVal: min(105, Double(fallbackHR) + 8 + delta))
+        }
+
+        return SleepNightSummary(
+            id: UUID(),
+            title: "最近一晚 · Apple 健康",
+            bedTime: bedTime,
+            wakeTime: wakeTime,
+            scoreBreakdown: SleepScoreBreakdown(
+                totalScore: totalScore,
+                gradeText: grade,
+                durationScore: durationScore,
+                durationMax: 50,
+                bedtimeScore: bedtimeScore,
+                bedtimeMax: 30,
+                interruptionScore: interruptionScore,
+                interruptionMax: 20,
+                commentary: commentary
+            ),
+            avgSpO2: fallbackSpO2,
+            avgBedtimeText: bedText,
+            lastBedtimeText: bedText,
+            segments: latestNightSegments,
+            respiratoryBuckets: respBuckets,
+            sleepHeartRateBuckets: hrBuckets,
+            bedtimeConsistencyHours: weeklyBars.map(\.hours),
+            weeklyBars: weeklyBars
+        )
+    }
+
+    private static func mapSleepStage(_ value: Int) -> SleepStageKind? {
+        if #available(iOS 16.0, *) {
+            switch value {
+            case HKCategoryValueSleepAnalysis.asleepDeep.rawValue:
+                return .deep
+            case HKCategoryValueSleepAnalysis.asleepCore.rawValue,
+                 HKCategoryValueSleepAnalysis.asleepUnspecified.rawValue:
+                return .core
+            case HKCategoryValueSleepAnalysis.asleepREM.rawValue:
+                return .rem
+            case HKCategoryValueSleepAnalysis.awake.rawValue:
+                return .awake
+            default:
+                return nil
+            }
+        } else {
+            switch value {
+            case HKCategoryValueSleepAnalysis.awake.rawValue:
+                return .awake
+            case HKCategoryValueSleepAnalysis.asleep.rawValue:
+                return .core
+            default:
+                return nil
+            }
+        }
+    }
+
+    private static func chineseWorkoutName(_ type: HKWorkoutActivityType) -> String {
+        switch type {
+        case .running: return "户外跑步"
+        case .walking: return "户外步行"
+        case .cycling: return "骑行"
+        case .swimming: return "游泳"
+        case .traditionalStrengthTraining, .functionalStrengthTraining: return "力量训练"
+        case .hiking: return "徒步"
+        case .badminton: return "羽毛球"
+        case .basketball: return "篮球"
+        case .yoga: return "瑜伽"
+        default: return "体能训练"
         }
     }
 }

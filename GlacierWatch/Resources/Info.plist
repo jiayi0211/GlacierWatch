@@ -31,7 +31,13 @@
 	<key>NSHealthUpdateUsageDescription</key>
 	<string>GlacierWatch 需要将手表本地同步的睡眠分期、心率、血氧、步数与运动记录写入 Apple 健康。所有数据仅保存在本机，不上传任何第三方服务器。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>GlacierWatch 仅在您触发天气同步时获取当前位置经纬度，通过 Open-Meteo 获取气象并推送至手表。</string>
+	<string>GlacierWatch 仅在您触发天气同步或开启坐车防过站测距时获取当前位置，不上传任何第三方账号服务器。</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>当您开启「锁屏转向导航」或「坐车防过站」时，GlacierWatch 需要在锁屏后台实时追踪位置并向 Redmi Watch 2 推送左转/右转/直行与到站震动提醒。</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>GlacierWatch 需要读取您未来 3 天的系统日历日程，以便同步提醒至 Redmi Watch 2。</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>GlacierWatch 需要读取您未来 3 天的系统日历日程，以便同步提醒至 Redmi Watch 2。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -40,6 +46,7 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>
+		<string>location</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict>

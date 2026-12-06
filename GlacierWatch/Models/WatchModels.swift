@@ -10,8 +10,8 @@ enum MainTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .overview: return "手表"
-        case .health: return "睡眠压力"
-        case .control: return "过滤控制"
+        case .health: return "健康"
+        case .control: return "控制"
         }
     }
 
@@ -19,17 +19,47 @@ enum MainTab: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return "applewatch"
         case .health: return "heart.fill"
-        case .control: return "bell.badge.fill"
+        case .control: return "slider.horizontal.3"
         }
     }
 }
 
 enum HealthSubTab: String, CaseIterable, Identifiable {
     case sleep = "睡眠评分"
-    case stress = "压力与 HRV"
-    case vitals = "生命体征"
+    case stress = "精力与恢复"
+    case vitals = "负荷与体征"
 
     var id: String { rawValue }
+}
+
+enum ControlSubTab: String, CaseIterable, Identifiable {
+    case commute = "出行与控制"
+    case filter  = "消息与过滤"
+    case device  = "设备与提醒"
+
+    var id: String { rawValue }
+}
+
+enum HealthDataSource: Equatable {
+    case demoPreview
+    case appleHealthHistory
+    case watchBLELive
+
+    var badgeText: String {
+        switch self {
+        case .demoPreview: return "预览"
+        case .appleHealthHistory: return "健康实测"
+        case .watchBLELive: return "手表直连"
+        }
+    }
+
+    var descriptionText: String {
+        switch self {
+        case .demoPreview: return "本地预览数据 · 点右上角可读取 Apple 健康实测"
+        case .appleHealthHistory: return "已接入 Apple 健康真实历史（驱动身体电量与负荷）"
+        case .watchBLELive: return "Redmi Watch 2 蓝牙直连实时数据"
+        }
+    }
 }
 
 enum WatchConnectionPhase: Equatable {
@@ -51,7 +81,56 @@ enum WatchConnectionPhase: Equatable {
         }
     }
 
-    var isLiveConnected: Bool { self == .connected }
+    var isLiveConnected: Bool { self == .connected || self == .authenticating }
+}
+
+enum K65WriteChannel: String, CaseIterable, Identifiable, Codable {
+    case fdabData0003
+    case fdabControl0002
+    case fe95Auth0051
+    case fe95Data0052
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .fdabData0003: return "FDAB/0003"
+        case .fdabControl0002: return "FDAB/0002"
+        case .fe95Auth0051: return "FE95/0051"
+        case .fe95Data0052: return "FE95/0052"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .fdabData0003: return "FDAB/0003 · Wear RFCOMM 主通道"
+        case .fdabControl0002: return "FDAB/0002 · Wear 控制/握手"
+        case .fe95Auth0051: return "FE95/0051 · Mi 控制/认证"
+        case .fe95Data0052: return "FE95/0052 · Mi 数据通道"
+        }
+    }
+}
+
+struct WatchHardwareInfo: Equatable {
+    var manufacturer: String?
+    var serialNumber: String?
+    var bleStackRevision: String?
+    var hardwareRevision: String?
+    var miServiceVersionHex: String?
+    var wearSDPHex: String?
+    var macAddress: String?
+    var productID: UInt16?
+
+    var hasAnyInfo: Bool {
+        manufacturer != nil || serialNumber != nil || bleStackRevision != nil || hardwareRevision != nil || miServiceVersionHex != nil || wearSDPHex != nil || macAddress != nil
+    }
+
+    var compactBadgeText: String {
+        if let ble = bleStackRevision, !ble.isEmpty {
+            return "BLE \(ble)"
+        }
+        return "v1.2.253"
+    }
 }
 
 enum WatchFaceStyle: String, CaseIterable, Identifiable, Codable {
@@ -176,6 +255,47 @@ struct WatchSettings: Codable, Equatable {
     var autoWeatherPushEnabled: Bool = true
     var sideButtonShortcut: SideButtonShortcut = .workout
     var bodyProfile: UserBodyProfile = UserBodyProfile()
+
+    // 智能本地提醒（经 iOS ANCS 震动手表）
+    var disconnectAlertEnabled: Bool = true
+    var bedtimeReminderEnabled: Bool = false
+    var bedtimeReminderHour: Int = 23
+    var bedtimeReminderMinute: Int = 0
+    var morningBriefEnabled: Bool = false
+    var morningBriefHour: Int = 8
+    var morningBriefMinute: Int = 0
+
+    enum CodingKeys: String, CodingKey {
+        case dndEnabled, wristRaiseEnabled, continuousHREnabled, highHeartRateAlertBPM
+        case nightSpO2Enabled, allDayStressAndHRVEnabled, highStressAlertEnabled
+        case sedentaryReminderEnabled, autoWeatherPushEnabled, sideButtonShortcut, bodyProfile
+        case disconnectAlertEnabled, bedtimeReminderEnabled, bedtimeReminderHour, bedtimeReminderMinute
+        case morningBriefEnabled, morningBriefHour, morningBriefMinute
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        dndEnabled = try c.decodeIfPresent(Bool.self, forKey: .dndEnabled) ?? false
+        wristRaiseEnabled = try c.decodeIfPresent(Bool.self, forKey: .wristRaiseEnabled) ?? true
+        continuousHREnabled = try c.decodeIfPresent(Bool.self, forKey: .continuousHREnabled) ?? true
+        highHeartRateAlertBPM = try c.decodeIfPresent(Int.self, forKey: .highHeartRateAlertBPM) ?? 120
+        nightSpO2Enabled = try c.decodeIfPresent(Bool.self, forKey: .nightSpO2Enabled) ?? true
+        allDayStressAndHRVEnabled = try c.decodeIfPresent(Bool.self, forKey: .allDayStressAndHRVEnabled) ?? true
+        highStressAlertEnabled = try c.decodeIfPresent(Bool.self, forKey: .highStressAlertEnabled) ?? true
+        sedentaryReminderEnabled = try c.decodeIfPresent(Bool.self, forKey: .sedentaryReminderEnabled) ?? true
+        autoWeatherPushEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoWeatherPushEnabled) ?? true
+        sideButtonShortcut = try c.decodeIfPresent(SideButtonShortcut.self, forKey: .sideButtonShortcut) ?? .workout
+        bodyProfile = try c.decodeIfPresent(UserBodyProfile.self, forKey: .bodyProfile) ?? UserBodyProfile()
+        disconnectAlertEnabled = try c.decodeIfPresent(Bool.self, forKey: .disconnectAlertEnabled) ?? true
+        bedtimeReminderEnabled = try c.decodeIfPresent(Bool.self, forKey: .bedtimeReminderEnabled) ?? false
+        bedtimeReminderHour = try c.decodeIfPresent(Int.self, forKey: .bedtimeReminderHour) ?? 23
+        bedtimeReminderMinute = try c.decodeIfPresent(Int.self, forKey: .bedtimeReminderMinute) ?? 0
+        morningBriefEnabled = try c.decodeIfPresent(Bool.self, forKey: .morningBriefEnabled) ?? false
+        morningBriefHour = try c.decodeIfPresent(Int.self, forKey: .morningBriefHour) ?? 8
+        morningBriefMinute = try c.decodeIfPresent(Int.self, forKey: .morningBriefMinute) ?? 0
+    }
 }
 
 struct WeatherSnapshot: Codable, Equatable {
@@ -187,6 +307,11 @@ struct WeatherSnapshot: Codable, Equatable {
     var weatherCode: Int
     var conditionText: String
     var updatedAt: Date
+    var apparentTempC: Double? = nil
+    var uvIndexMax: Double? = nil
+    var precipProbability: Int? = nil
+    var sunriseText: String? = nil
+    var sunsetText: String? = nil
 
     static let sample = WeatherSnapshot(
         cityName: "当前位置",
@@ -196,7 +321,12 @@ struct WeatherSnapshot: Codable, Equatable {
         pressureHPa: 1016,
         weatherCode: 0,
         conditionText: "晴",
-        updatedAt: Date()
+        updatedAt: Date(),
+        apparentTempC: 21,
+        uvIndexMax: 5.2,
+        precipProbability: 10,
+        sunriseText: "06:48",
+        sunsetText: "17:16"
     )
 }
 
@@ -205,6 +335,14 @@ struct DiscoveredWatch: Identifiable, Equatable {
     let name: String
     let rssi: Int
     let advertisesXiaomiService: Bool
+    var advertisesFDAB: Bool = false
+    var productID: UInt16? = nil
+    var macAddress: String? = nil
+    var isSystemConnected: Bool = false
+
+    var isK65Matched: Bool {
+        productID == 0x1467 || name.localizedCaseInsensitiveContains("Redmi Watch 2")
+    }
 }
 
 struct BLELogEntry: Identifiable, Equatable {
@@ -215,15 +353,23 @@ struct BLELogEntry: Identifiable, Equatable {
         case warn = "WARN"
     }
 
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
     let id = UUID()
     let timestamp: Date
     let direction: Direction
     let message: String
 
     var timeString: String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        return formatter.string(from: timestamp)
+        Self.timeFormatter.string(from: timestamp)
+    }
+
+    var formattedLine: String {
+        "[\(timeString)] [\(direction.rawValue)] \(message)"
     }
 }
 

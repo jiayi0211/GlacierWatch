@@ -25,7 +25,7 @@ final class WeatherService: NSObject, ObservableObject {
         let cityLabel = await reverseGeocodeCity(coord) ?? "当前位置"
 
         let urlString = String(
-            format: "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,weather_code,surface_pressure&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1",
+            format: "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,apparent_temperature,weather_code,surface_pressure&daily=temperature_2m_max,temperature_2m_min,uv_index_max,precipitation_probability_max,sunrise,sunset&timezone=auto&forecast_days=1",
             coord.latitude,
             coord.longitude
         )
@@ -46,7 +46,12 @@ final class WeatherService: NSObject, ObservableObject {
                 pressureHPa: decoded.current.surfacePressure ?? 1013.0,
                 weatherCode: code,
                 conditionText: Self.chineseDescription(forWMO: code),
-                updatedAt: Date()
+                updatedAt: Date(),
+                apparentTempC: decoded.current.apparentTemperature,
+                uvIndexMax: decoded.daily.uvIndexMax?.first,
+                precipProbability: decoded.daily.precipitationProbabilityMax?.first,
+                sunriseText: Self.extractHHMM(decoded.daily.sunrise?.first),
+                sunsetText: Self.extractHHMM(decoded.daily.sunset?.first)
             )
             await MainActor.run {
                 self.currentWeather = snap
@@ -87,6 +92,12 @@ final class WeatherService: NSObject, ObservableObject {
         }
     }
 
+    static func extractHHMM(_ iso: String?) -> String? {
+        guard let iso, let tIdx = iso.firstIndex(of: "T") else { return nil }
+        let after = iso[iso.index(after: tIdx)...]
+        return String(after.prefix(5))
+    }
+
     static func chineseDescription(forWMO code: Int) -> String {
         switch code {
         case 0: return "晴"
@@ -122,11 +133,13 @@ extension WeatherService: CLLocationManagerDelegate {
 private struct OpenMeteoResponse: Decodable {
     struct Current: Decodable {
         let temperature2m: Double
+        let apparentTemperature: Double?
         let weatherCode: Int
         let surfacePressure: Double?
 
         enum CodingKeys: String, CodingKey {
             case temperature2m = "temperature_2m"
+            case apparentTemperature = "apparent_temperature"
             case weatherCode = "weather_code"
             case surfacePressure = "surface_pressure"
         }
@@ -135,10 +148,18 @@ private struct OpenMeteoResponse: Decodable {
     struct Daily: Decodable {
         let temperature2mMax: [Double]
         let temperature2mMin: [Double]
+        let uvIndexMax: [Double]?
+        let precipitationProbabilityMax: [Int]?
+        let sunrise: [String]?
+        let sunset: [String]?
 
         enum CodingKeys: String, CodingKey {
             case temperature2mMax = "temperature_2m_max"
             case temperature2mMin = "temperature_2m_min"
+            case uvIndexMax = "uv_index_max"
+            case precipitationProbabilityMax = "precipitation_probability_max"
+            case sunrise
+            case sunset
         }
     }
 

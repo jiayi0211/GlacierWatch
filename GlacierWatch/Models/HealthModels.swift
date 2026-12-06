@@ -70,10 +70,14 @@ struct SleepSegment: Identifiable, Codable, Equatable {
         max(1, Int(end.timeIntervalSince(start) / 60.0))
     }
 
-    var timeRangeText: String {
+    private static let timeFormatter: DateFormatter = {
         let fmt = DateFormatter()
         fmt.dateFormat = "HH:mm"
-        return "\(fmt.string(from: start))–\(fmt.string(from: end))"
+        return fmt
+    }()
+
+    var timeRangeText: String {
+        "\(Self.timeFormatter.string(from: start))–\(Self.timeFormatter.string(from: end))"
     }
 }
 
@@ -323,6 +327,13 @@ struct DailyHealthSnapshot: Codable, Equatable {
     var distanceKm: Double
     var stress: StressHRVSummary
     var latestWorkout: WorkoutSummary
+
+    // 来自 Apple 健康真实历史回读的 7日/28日负荷与个人常态基准（有值时优先驱动算法）
+    var realDaily7Loads: [Double]? = nil
+    var realChronic28Load: Double? = nil
+    var baselineRestingHR: Double? = nil
+    var baselineHRVMs: Double? = nil
+    var hasRealBatteryTelemetry: Bool = false
 
     var stepProgress: Double { min(1.0, Double(todaySteps) / Double(max(1, stepGoal))) }
 

@@ -1,7 +1,7 @@
 import Foundation
 
 enum SharedAppConfig {
-    static let appGroupID = "group.com.glacierwatch.k65companion"
+    static let appGroupID = "group.com.commonuse.magic"
     static let smsRulesKey = "glacierwatch.smsFilterRules.v1"
 
     static var sharedDefaults: UserDefaults {

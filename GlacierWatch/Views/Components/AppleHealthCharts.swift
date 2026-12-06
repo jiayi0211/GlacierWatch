@@ -62,36 +62,44 @@ struct VitalsNormalBandView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(
                         LinearGradient(
                             colors: scheme == .dark
-                                ? [dotColor.opacity(0.26), dotColor.opacity(0.12)]
-                                : [dotColor.opacity(0.22), dotColor.opacity(0.10)],
+                                ? [dotColor.opacity(0.16), dotColor.opacity(0.05)]
+                                : [dotColor.opacity(0.11), dotColor.opacity(0.04)],
                             startPoint: .top,
                             endPoint: .bottom
                         )
                     )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(GlacierTheme.hairlineBorder(scheme), lineWidth: 0.7)
+                    )
 
-                VStack {
-                    Rectangle().fill(Color.secondary.opacity(0.22)).frame(height: 3)
-                    Spacer()
-                    Rectangle().fill(Color.secondary.opacity(0.22)).frame(height: 3)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                // Calibrated horizontal center reference hairline
+                Rectangle()
+                    .fill(scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.08))
+                    .frame(height: 0.6)
 
                 HStack {
                     ForEach(Array(dotOffsets.enumerated()), id: \.offset) { idx, offset in
                         Spacer()
                         let isLast = idx == dotOffsets.count - 1
-                        Circle()
-                            .fill(GlacierTheme.cardFill(scheme))
-                            .overlay(
-                                Circle().stroke(dotColor, lineWidth: isLast ? 3.2 : 2.6)
-                            )
-                            .frame(width: isLast ? 13 : 11, height: isLast ? 13 : 11)
-                            .shadow(color: dotColor.opacity(0.32), radius: 4, x: 0, y: 2)
-                            .offset(y: offset * (height * 0.24))
+                        ZStack {
+                            if isLast {
+                                Circle()
+                                    .fill(dotColor.opacity(0.24))
+                                    .frame(width: 18, height: 18)
+                            }
+                            Circle()
+                                .fill(GlacierTheme.cardFill(scheme))
+                                .overlay(
+                                    Circle().stroke(dotColor, lineWidth: isLast ? 2.6 : 1.8)
+                                )
+                                .frame(width: isLast ? 11 : 8.5, height: isLast ? 11 : 8.5)
+                        }
+                        .offset(y: offset * (height * 0.24))
                     }
                     Spacer()
                 }
@@ -110,10 +118,14 @@ struct AppleSleepRibbonChartView: View {
         max(60, night.wakeTime.timeIntervalSince(night.bedTime))
     }
 
-    private func fmtTime(_ d: Date) -> String {
+    private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm"
-        return f.string(from: d)
+        return f
+    }()
+
+    private func fmtTime(_ d: Date) -> String {
+        Self.timeFormatter.string(from: d)
     }
 
     var body: some View {
@@ -207,32 +219,31 @@ struct AppleSleepRibbonChartView: View {
                 }
             }
 
-            // Interactive Inspector Pill
+            // Interactive Inspector Strip (Quiet recessed telemetry bar)
             HStack {
                 if let seg = selectedSegment {
                     Text("\(seg.timeRangeText) · \(seg.stage.chineseName) \(seg.durationMinutes) 分钟")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
                     Spacer()
-                    Text(seg.stage.hkIdentifierLabel)
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundColor(GlacierTheme.appleIndigo)
+                    Text("已选中")
+                        .font(.caption2.weight(.medium))
+                        .foregroundColor(GlacierTheme.opticalBlue)
                 } else {
-                    Text("轻点分期块查看时段与 HealthKit 对应类型")
-                        .font(.system(size: 11))
+                    Text("轻点任意睡眠色块，查看对应起止时间与分期时长")
+                        .font(.caption2)
                         .foregroundColor(.secondary)
                     Spacer()
-                    Text("HKCategoryValueSleepAnalysis")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(GlacierTheme.appleIndigo)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+                    Text("\(night.segments.count) 段记录")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(.secondary)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7.5)
             .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(GlacierTheme.accentBlue.opacity(0.11))
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color.secondary.opacity(0.08))
             )
         }
     }
@@ -376,6 +387,7 @@ struct WeeklySleepChartView: View {
     var body: some View {
         GeometryReader { geo in
             let maxH = max(8.8, bars.map(\.hours).max() ?? 8.8)
+            let avgH = bars.isEmpty ? 6.8 : (bars.map(\.hours).reduce(0, +) / Double(bars.count))
             let plotH = geo.size.height - 18
             ZStack(alignment: .top) {
                 HStack(alignment: .bottom, spacing: 8) {
@@ -395,7 +407,7 @@ struct WeeklySleepChartView: View {
                 Capsule()
                     .fill(GlacierTheme.appleIndigo)
                     .frame(height: 3)
-                    .offset(y: plotH * 0.24)
+                    .offset(y: max(0, plotH * CGFloat(1.0 - avgH / maxH)))
             }
         }
         .frame(height: 98)
@@ -426,5 +438,145 @@ struct VitalityRingsMiniView: View {
                 .rotationEffect(.degrees(-90))
         }
         .frame(width: size, height: size)
+    }
+}
+
+/// Garmin 风格 0-100 身体电量充放电曲线（夜间充电峰值 + 白天随压力与活动消耗）
+struct BodyBatteryCurveChartView: View {
+    let points: [Int]
+
+    var body: some View {
+        VStack(spacing: 5) {
+            GeometryReader { geo in
+                let w = geo.size.width
+                let h = geo.size.height
+                let count = max(2, points.count)
+
+                ZStack(alignment: .topLeading) {
+                    // 水平虚线参考网格 (25 / 50 / 75)
+                    ForEach([0.25, 0.5, 0.75], id: \.self) { ratio in
+                        Path { p in
+                            let y = h * CGFloat(1.0 - ratio)
+                            p.move(to: CGPoint(x: 0, y: y))
+                            p.addLine(to: CGPoint(x: w, y: y))
+                        }
+                        .stroke(Color.secondary.opacity(0.16), style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
+                    }
+
+                    // 渐变填充区域
+                    Path { path in
+                        for (idx, val) in points.enumerated() {
+                            let x = w * CGFloat(idx) / CGFloat(count - 1)
+                            let y = h * CGFloat(1.0 - Double(min(100, max(0, val))) / 100.0)
+                            if idx == 0 {
+                                path.move(to: CGPoint(x: x, y: h))
+                                path.addLine(to: CGPoint(x: x, y: y))
+                            } else {
+                                path.addLine(to: CGPoint(x: x, y: y))
+                            }
+                        }
+                        path.addLine(to: CGPoint(x: w, y: h))
+                        path.closeSubpath()
+                    }
+                    .fill(
+                        LinearGradient(
+                            colors: [GlacierTheme.accentBlue.opacity(0.32), GlacierTheme.mint.opacity(0.04)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
+                    // 主折线
+                    Path { path in
+                        for (idx, val) in points.enumerated() {
+                            let x = w * CGFloat(idx) / CGFloat(count - 1)
+                            let y = h * CGFloat(1.0 - Double(min(100, max(0, val))) / 100.0)
+                            if idx == 0 { path.move(to: CGPoint(x: x, y: y)) }
+                            else { path.addLine(to: CGPoint(x: x, y: y)) }
+                        }
+                    }
+                    .stroke(
+                        LinearGradient(
+                            colors: [GlacierTheme.mint, GlacierTheme.accentBlue, GlacierTheme.appleIndigo],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        ),
+                        style: StrokeStyle(lineWidth: 2.8, lineCap: .round, lineJoin: .round)
+                    )
+
+                    // 终点白心圆点
+                    if let last = points.last {
+                        let y = h * CGFloat(1.0 - Double(min(100, max(0, last))) / 100.0)
+                        Circle()
+                            .fill(Color.white)
+                            .overlay(Circle().stroke(GlacierTheme.deepBlue, lineWidth: 2.5))
+                            .frame(width: 9, height: 9)
+                            .position(x: w - 4, y: min(h - 5, max(5, y)))
+                    }
+                }
+            }
+            .frame(height: 88)
+
+            HStack {
+                Text("00:00 睡眠充电")
+                Spacer()
+                Text("早晨峰值")
+                Spacer()
+                Text("现在")
+            }
+            .font(.system(size: 10, weight: .medium))
+            .foregroundColor(.secondary)
+        }
+    }
+}
+
+/// watchOS 26 风格 7 日急性训练负荷柱状图 vs 28 日慢性体能基准带
+struct TrainingLoadACWRChartView: View {
+    let dailyLoads: [Double]
+    let chronicBaseline: Double
+
+    private let labels = ["前6", "前5", "前4", "前3", "前2", "昨", "今"]
+
+    var body: some View {
+        GeometryReader { geo in
+            let maxVal = max(chronicBaseline * 1.45, (dailyLoads.max() ?? 60) * 1.15, 40)
+            let plotH = max(24, geo.size.height - 18)
+            let baseY = plotH * CGFloat(1.0 - min(1.0, chronicBaseline / maxVal))
+            let bandTop = plotH * CGFloat(1.0 - min(1.0, (chronicBaseline * 1.25) / maxVal))
+            let bandBot = plotH * CGFloat(1.0 - min(1.0, (chronicBaseline * 0.80) / maxVal))
+
+            ZStack(alignment: .topLeading) {
+                // 28 日最佳适应窗口带 (0.80x ~ 1.25x)
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(GlacierTheme.mint.opacity(0.13))
+                    .frame(height: max(8, bandBot - bandTop))
+                    .offset(y: bandTop)
+
+                // 28 日慢性基线虚线
+                Path { p in
+                    p.move(to: CGPoint(x: 0, y: baseY))
+                    p.addLine(to: CGPoint(x: geo.size.width, y: baseY))
+                }
+                .stroke(GlacierTheme.mint, style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+
+                // 7 日急性负荷柱图
+                HStack(alignment: .bottom, spacing: 8) {
+                    ForEach(Array(dailyLoads.enumerated()), id: \.offset) { idx, val in
+                        let isToday = idx == dailyLoads.count - 1
+                        VStack(spacing: 4) {
+                            Spacer(minLength: 0)
+                            RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                .fill(isToday ? GlacierTheme.accentBlue : GlacierTheme.appleIndigo.opacity(0.45))
+                                .frame(height: max(8, plotH * CGFloat(val / maxVal)))
+                            Text(idx < labels.count ? labels[idx] : "")
+                                .font(.system(size: 10, weight: isToday ? .bold : .medium))
+                                .foregroundColor(isToday ? .primary : .secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+        }
+        .frame(height: 104)
     }
 }

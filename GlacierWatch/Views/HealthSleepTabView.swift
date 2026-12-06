@@ -1,429 +1,605 @@
 import SwiftUI
 
+/// GlacierWatch 健康与机能 Tab
+/// 严格融合：Dinggao 精密光学仪表 + Make Interfaces Feel Better 同心圆角/安静中性色/tabular-nums
+/// + affectUI 零重复/静默色纪律 + Anti UI Slop 单色激光点缀与零开发者黑话
 struct HealthSleepTabView: View {
     @Environment(\.colorScheme) private var scheme
     @EnvironmentObject private var app: AppState
     @State private var selectedSegment: SleepSegment?
 
     var body: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(spacing: 13) {
-                // Header + One-Tap HealthKit Sync
-                HStack {
-                    Text("健康与机能")
-                        .font(.system(size: 20, weight: .heavy, design: .rounded))
-                    Spacer()
+        NavigationStack {
+            ZStack {
+                GlacierTheme.pageBackground(scheme)
+
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 14) {
+                        // Quiet source telemetry line
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(app.healthDataSource == .demoPreview ? Color.secondary : GlacierTheme.opticalBlue)
+                                .frame(width: 5.5, height: 5.5)
+                            Text(app.healthDataSource.descriptionText)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                            Spacer()
+                        }
+
+                        // Optical Refractive 3-Way Segmented Capsule (Glass on control, plain panels below)
+                        OpticalSegmentedCapsule(
+                            items: HealthSubTab.allCases,
+                            selection: $app.selectedHealthSubTab,
+                            title: \.rawValue
+                        )
+
+                        switch app.selectedHealthSubTab {
+                        case .sleep:
+                            sleepSection
+                        case .stress:
+                            stressAndHRVSection
+                        case .vitals:
+                            vitalsAndFitnessSection
+                        }
+
+                        Spacer(minLength: 24)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 2)
+                }
+                .refreshable {
+                    await app.performFullSyncAsync()
+                }
+            }
+            .navigationTitle("健康与机能")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        app.triggerAppleHealthRead()
+                    } label: {
+                        Label(app.isReadingHealthKit ? "读取…" : "读健康", systemImage: "heart.text.square")
+                            .foregroundColor(app.healthDataSource == .appleHealthHistory ? GlacierTheme.opticalBlue : .primary)
+                    }
+                    .disabled(app.isReadingHealthKit)
+
                     Button {
                         app.syncFullHealthToHealthKit()
                     } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "heart.fill").font(.system(size: 11, weight: .bold))
-                            Text(app.isSyncingHealthKit ? "同步中…" : "同步 Apple 健康")
-                                .font(.system(size: 11.5, weight: .bold))
-                        }
-                        .foregroundColor(GlacierTheme.deepBlue)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Capsule().fill(GlacierTheme.cardFill(scheme)))
-                        .overlay(Capsule().stroke(GlacierTheme.cardBorder(scheme), lineWidth: 1))
+                        Label(app.isSyncingHealthKit ? "同步…" : "写健康", systemImage: "arrow.triangle.2.circlepath")
+                            .foregroundColor(.primary)
                     }
                     .disabled(app.isSyncingHealthKit)
                 }
-
-                // 3-way Segmented Pill (睡眠评分 / 压力与 HRV / 生命体征)
-                Picker("健康维度", selection: $app.selectedHealthSubTab) {
-                    ForEach(HealthSubTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                switch app.selectedHealthSubTab {
-                case .sleep:
-                    sleepSection
-                case .stress:
-                    stressAndHRVSection
-                case .vitals:
-                    vitalsAndFitnessSection
-                }
-
-                Spacer(minLength: 96)
             }
-            .padding(.horizontal, 17)
-            .padding(.top, 8)
         }
     }
 
-    // MARK: - 1. Apple Health Sleep Suite (Mirrors User's 5 Screenshots!)
+    // MARK: - 1. 睡眠评分与夜间架构
 
     private var sleepSection: some View {
         let night = app.activeSleepNight
         let sb = night.scoreBreakdown
 
-        return VStack(spacing: 12) {
-            // 1. Sleep Score 3-Segment Ring Card
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("睡眠评分").font(.system(size: 13, weight: .bold)).foregroundColor(GlacierTheme.appleIndigo)
-                    Spacer()
-                    Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundColor(.secondary)
+        return VStack(spacing: 13) {
+            // 1.1 Sleep Score 60-Tick Optical Dial Instrument (Zero duplicate score numbers)
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .center, spacing: 16) {
+                    DampedTickDialView(
+                        progress: Double(sb.totalScore) / 100.0,
+                        valueText: "\(sb.totalScore)",
+                        labelText: "SLEEP SCORE",
+                        accent: GlacierTheme.opticalBlue,
+                        size: 118
+                    )
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(sb.gradeText)
+                                .font(.title3.weight(.semibold))
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Text(night.compactDuration)
+                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                .foregroundColor(GlacierTheme.opticalBlue)
+                        }
+
+                        VStack(spacing: 7) {
+                            factorLine(dot: GlacierTheme.opticalBlue, label: "总时长", score: sb.durationScore, max: sb.durationMax)
+                            Divider().opacity(0.45)
+                            factorLine(dot: GlacierTheme.mint, label: "就寝规律", score: sb.bedtimeScore, max: sb.bedtimeMax)
+                            Divider().opacity(0.45)
+                            factorLine(dot: GlacierTheme.coral, label: "夜间中断", score: sb.interruptionScore, max: sb.interruptionMax)
+                        }
+                    }
                 }
 
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(sb.gradeText)
-                            .font(.system(size: 32, weight: .heavy))
-                        scoreLegendRow(color: GlacierTheme.accentBlue, text: "时长：\(sb.durationScore)/\(sb.durationMax)")
-                        scoreLegendRow(color: GlacierTheme.mint, text: "就寝：\(sb.bedtimeScore)/\(sb.bedtimeMax)")
-                        scoreLegendRow(color: GlacierTheme.coral, text: "中断：\(sb.interruptionScore)/\(sb.interruptionMax)")
-                    }
-                    Spacer()
-                    ThreeSegmentScoreRingView(
-                        centerNumber: "\(sb.totalScore)",
-                        seg1Ratio: Double(sb.bedtimeScore), seg1Color: GlacierTheme.mint,
-                        seg2Ratio: Double(sb.interruptionScore), seg2Color: GlacierTheme.coral,
-                        seg3Ratio: Double(sb.durationScore), seg3Color: GlacierTheme.accentBlue
-                    )
-                }
+                Divider().opacity(0.45)
 
                 Text(sb.commentary)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(.primary)
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
             }
-            .glacierCard()
+            .skyGlassCard(cornerRadius: 22, padding: 16)
 
-            // 2. Dual Square Cards: Sleep Mini + Vitals Band
-            HStack(spacing: 11) {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text("睡眠").font(.system(size: 13, weight: .bold)).foregroundColor(GlacierTheme.appleIndigo)
-                        Spacer()
-                        Image(systemName: "chevron.right").font(.system(size: 11)).foregroundColor(.secondary)
-                    }
-                    // Compact 4-stage visual preview
-                    HStack(alignment: .bottom, spacing: 3) {
-                        ForEach(night.segments.prefix(12)) { seg in
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .fill(GlacierTheme.stageColor(seg.stage))
-                                .frame(maxWidth: .infinity)
-                                .frame(height: miniHeight(for: seg.stage))
-                        }
-                    }
-                    .frame(height: 68, alignment: .bottom)
-                    Text(night.formattedDuration)
-                        .font(.system(size: 16, weight: .heavy, design: .rounded))
-                        .foregroundColor(GlacierTheme.appleIndigo)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-                .frame(maxWidth: .infinity)
-                .glacierCard(cornerRadius: 24, padding: 14)
-
-                Button {
-                    withAnimation { app.selectedHealthSubTab = .vitals }
-                } label: {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("生命体征").font(.system(size: 13, weight: .bold)).foregroundColor(GlacierTheme.accentBlue)
-                            Spacer()
-                            Image(systemName: "chevron.right").font(.system(size: 11)).foregroundColor(.secondary)
-                        }
-                        VitalsNormalBandView(dotOffsets: [0.1, -0.4, 0.2, 0.2], height: 68)
-                        Text("正常")
-                            .font(.system(size: 16, weight: .heavy))
-                            .foregroundColor(GlacierTheme.accentBlue)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .glacierCard(cornerRadius: 24, padding: 14)
-                }
-                .buttonStyle(.plain)
-            }
-
-            // 3. Sleep Stages Luminous Ribbon Detail Card
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label("睡眠：阶段", systemImage: "bed.double.fill")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(GlacierTheme.appleIndigo)
+            // 1.2 Sleep Stages Optical Ribbon Timeline
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("睡眠分期轨迹")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.primary)
                     Spacer()
+                    Text(night.formattedDuration)
+                        .font(.caption.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundColor(.secondary)
                     #if ENABLE_PROTOCOL_LAB
-                    Button(app.stageMapping.isHardwareVerified ? "已实证" : "T-01 校准 ›") {
-                        app.showLabSheet = true
+                    if !app.stageMapping.isHardwareVerified {
+                        Button("校准") { app.showLabSheet = true }
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(GlacierTheme.opticalBlue)
                     }
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.orange)
                     #endif
                 }
-                Text("这是你昨晚 \(night.formattedDuration) 的睡眠期间所处的阶段。")
-                    .font(.system(size: 14.5, weight: .bold))
-                Divider()
+
                 AppleSleepRibbonChartView(night: night, selectedSegment: $selectedSegment)
             }
-            .glacierCard()
+            .glacierCard(cornerRadius: 22, padding: 16)
 
-            // 4. Respiratory Rate: Sleep (Range Capsules)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("呼吸频率：睡眠", systemImage: "lungs.fill")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(GlacierTheme.stageREM)
+            // 1.3 Nocturnal Heart Rate & Respiratory Rate Precision Range Capsules
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("夜间心率区间")
+                        .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text("次/分钟").font(.system(size: 11)).foregroundColor(.secondary)
+                    Text("\(night.sleepMinHR)–\(night.sleepMaxHR) bpm")
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.primary)
                 }
-                Text("这是你睡眠期间的呼吸频率（\(night.respMin)–\(night.respMax) 次/分钟）。")
-                    .font(.system(size: 14.5, weight: .bold))
-                Divider()
-                RangeCapsulesChartView(
-                    buckets: night.respiratoryBuckets,
-                    minDomain: 10,
-                    maxDomain: 21,
-                    colorProvider: { _ in GlacierTheme.stageREM },
-                    axisStart: "00:30",
-                    axisEnd: "07:26"
-                )
-            }
-            .glacierCard()
-
-            // 5. Heart Rate: Sleep (Range Capsules)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("心率：睡眠", systemImage: "heart.fill")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(GlacierTheme.heartRed)
-                    Spacer()
-                    Text("次/分钟").font(.system(size: 11)).foregroundColor(.secondary)
-                }
-                Text("睡眠期间，你的心率介于 \(night.sleepMinHR) 到 \(night.sleepMaxHR) 次/分钟之间。")
-                    .font(.system(size: 14.5, weight: .bold))
-                Divider()
                 RangeCapsulesChartView(
                     buckets: night.sleepHeartRateBuckets,
                     minDomain: 52,
                     maxDomain: 88,
-                    colorProvider: { _ in GlacierTheme.heartRed },
+                    colorProvider: { _ in GlacierTheme.opticalBlue },
                     axisStart: "00:30",
                     axisEnd: "07:26"
                 )
             }
-            .glacierCard()
+            .glacierCard(cornerRadius: 20, padding: 15)
 
-            // 6. Bedtime Consistency Card
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label("睡眠 · 就寝规律", systemImage: "bed.double.fill")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(GlacierTheme.appleIndigo)
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("夜间呼吸频率")
+                        .font(.subheadline.weight(.semibold))
                     Spacer()
+                    Text("\(night.respMin)–\(night.respMax) 次/分")
+                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.primary)
                 }
-                Text("昨晚你的就寝时间接近平均水平。")
-                    .font(.system(size: 14.5, weight: .bold))
-                Divider()
+                RangeCapsulesChartView(
+                    buckets: night.respiratoryBuckets,
+                    minDomain: 10,
+                    maxDomain: 21,
+                    colorProvider: { _ in GlacierTheme.opticalCyan },
+                    axisStart: "00:30",
+                    axisEnd: "07:26"
+                )
+            }
+            .glacierCard(cornerRadius: 20, padding: 15)
+
+            // 1.4 Bedtime Consistency & 7-Day Average
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("就寝规律与 7 日均值")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("均值 \(SleepNightSummary.formatMinutes(night.weeklyAverageMinutes))")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(GlacierTheme.opticalBlue)
+                }
+
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("平均就寝时间").font(.system(size: 11)).foregroundColor(.secondary)
-                        Text(night.avgBedtimeText).font(.system(size: 26, weight: .heavy, design: .rounded)).foregroundColor(GlacierTheme.mint)
+                        Text("平均就寝")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Text(night.avgBedtimeText)
+                            .font(.system(size: 24, weight: .light))
+                            .monospacedDigit()
                     }
+                    Spacer()
+                    Rectangle()
+                        .fill(GlacierTheme.hairlineBorder(scheme))
+                        .frame(width: 0.7, height: 28)
                     Spacer()
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text("昨晚就寝时间").font(.system(size: 11)).foregroundColor(.secondary)
-                        Text(night.lastBedtimeText).font(.system(size: 26, weight: .heavy, design: .rounded)).foregroundColor(GlacierTheme.appleIndigo)
+                        Text("昨晚就寝")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Text(night.lastBedtimeText)
+                            .font(.system(size: 24, weight: .light))
+                            .monospacedDigit()
+                            .foregroundColor(GlacierTheme.opticalBlue)
                     }
                 }
-                BedtimeConsistencyChartView(hours: night.bedtimeConsistencyHours)
-            }
-            .glacierCard()
+                .padding(.vertical, 2)
 
-            // 7. Weekly Summary 7-Day Average
-            VStack(alignment: .leading, spacing: 10) {
-                Label("每周提要", systemImage: "calendar")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(GlacierTheme.appleIndigo)
-                Text("你过去 7 天平均睡了 \(SleepNightSummary.formatChineseMinutes(night.weeklyAverageMinutes))。")
-                    .font(.system(size: 14.5, weight: .bold))
-                Divider()
-                HStack(alignment: .bottom, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("平均睡眠时间").font(.system(size: 11)).foregroundColor(.secondary)
-                        Text("\(night.weeklyAverageMinutes / 60) 小时").font(.system(size: 24, weight: .heavy, design: .rounded))
-                        Text("\(night.weeklyAverageMinutes % 60) 分钟").font(.system(size: 24, weight: .heavy, design: .rounded))
-                    }
-                    .frame(width: 98, alignment: .leading)
-                    WeeklySleepChartView(bars: night.weeklyBars)
-                }
+                BedtimeConsistencyChartView(hours: night.bedtimeConsistencyHours)
+                Divider().opacity(0.45)
+                WeeklySleepChartView(bars: night.weeklyBars)
             }
-            .glacierCard()
+            .glacierCard(cornerRadius: 22, padding: 16)
         }
     }
 
-    // MARK: - 2. Stress & HRV Suite (Same Apple Liquid Glass Standard!)
+    // MARK: - 2. 精力与恢复（身体电量 / 恢复负荷游标 / HRV / 全天压力）
 
     private var stressAndHRVSection: some View {
         let s = app.dailySnapshot.stress
-        return VStack(spacing: 12) {
-            // Stress 3-Segment Score Ring
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("全天压力评分 · K65 实证").font(.system(size: 13, weight: .bold)).foregroundColor(GlacierTheme.mint)
-                    Spacer()
-                    Text("bleapi_fitness_pressure").font(.system(size: 10, design: .monospaced)).foregroundColor(.secondary)
-                }
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(s.gradeText).font(.system(size: 32, weight: .heavy))
-                        scoreLegendRow(color: GlacierTheme.mint, text: "放松：\(s.relaxPercent)%")
-                        scoreLegendRow(color: GlacierTheme.stageREM, text: "正常：\(s.normalPercent)%")
-                        scoreLegendRow(color: GlacierTheme.coral, text: "偏高：\(s.highPercent)%")
-                    }
-                    Spacer()
-                    ThreeSegmentScoreRingView(
-                        centerNumber: "\(s.averageStress)",
-                        seg1Ratio: Double(s.relaxPercent), seg1Color: GlacierTheme.mint,
-                        seg2Ratio: Double(s.normalPercent), seg2Color: GlacierTheme.stageREM,
-                        seg3Ratio: Double(s.highPercent), seg3Color: GlacierTheme.coral
-                    )
-                }
-                Text(s.commentary).font(.system(size: 13, weight: .medium))
-            }
-            .glacierCard()
+        let bb = app.bodyBattery
+        let rec = app.recoveryStrain
+        let strainNorm = min(1.0, max(0.0, rec.currentStrain / 21.0))
 
-            // All-Day Stress Range Capsules
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("压力波动：全天", systemImage: "waveform.path.ecg")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(GlacierTheme.accentBlue)
+        return VStack(spacing: 13) {
+            // 2.1 Body Battery Energy Telemetry Curve
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("身体电量")
+                        .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text("范围 1–99").font(.system(size: 11)).foregroundColor(.secondary)
+                    Text(bb.statusText)
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(GlacierTheme.opticalBlue)
                 }
-                Text("今天你的压力介于 \(s.minStress) 到 \(s.maxStress) 之间，整体放松。")
-                    .font(.system(size: 14.5, weight: .bold))
-                Divider()
+
+                HStack(alignment: .firstTextBaseline) {
+                    Text("\(bb.currentLevel)")
+                        .font(.system(size: 40, weight: .light))
+                        .monospacedDigit()
+                    Text("/ 100")
+                        .font(.footnote)
+                        .monospacedDigit()
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    HStack(spacing: 14) {
+                        deltaStat(label: "充电", value: "+\(bb.chargedPoints)", tint: GlacierTheme.mint)
+                        deltaStat(label: "消耗", value: "-\(bb.drainedPoints)", tint: .primary)
+                        deltaStat(label: "晨峰", value: "\(bb.morningPeak)", tint: .primary)
+                    }
+                }
+
+                PrecisionWaveformView(
+                    values: bb.hourlyCurve,
+                    strokeColor: GlacierTheme.opticalBlue,
+                    height: 62
+                )
+
+                HStack {
+                    Text("00:00")
+                    Spacer()
+                    Text("08:00")
+                    Spacer()
+                    Text("16:00")
+                    Spacer()
+                    Text("22:00")
+                }
+                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                .foregroundColor(.secondary)
+            }
+            .skyGlassCard(cornerRadius: 22, padding: 16)
+
+            // 2.2 Recovery Dial + Daily Strain Vernier Scale (0–21)
+            VStack(alignment: .leading, spacing: 13) {
+                HStack(alignment: .center, spacing: 16) {
+                    DampedTickDialView(
+                        progress: Double(rec.recoveryPercent) / 100.0,
+                        valueText: "\(rec.recoveryPercent)%",
+                        labelText: "RECOVERY",
+                        accent: GlacierTheme.opticalBlue,
+                        size: 112
+                    )
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(rec.zone.shortLabel)
+                            .font(.headline.weight(.semibold))
+                        Text(rec.coachAdvice)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("建议负荷 \(String(format: "%.1f", rec.targetStrainLow))–\(String(format: "%.1f", rec.targetStrainHigh))")
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(GlacierTheme.opticalBlue)
+                    }
+                }
+
+                VernierRulerScaleView(
+                    normalizedPosition: strainNorm,
+                    readoutText: String(format: "STRAIN %.1f / 21.0", rec.currentStrain),
+                    leftTickLabel: "0.0 休整",
+                    centerTickLabel: String(format: "%.1f–%.1f 目标", rec.targetStrainLow, rec.targetStrainHigh),
+                    rightTickLabel: "21.0 极限",
+                    accent: GlacierTheme.opticalBlue
+                )
+            }
+            .glacierCard(cornerRadius: 22, padding: 16)
+
+            // 2.3 HRV (SDNN) Baseline Calibration Band
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("心率变异性 HRV")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text(s.hrvBaselineDeltaPercent >= 0 ? "+\(s.hrvBaselineDeltaPercent)% 较基线" : "\(s.hrvBaselineDeltaPercent)% 较基线")
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(GlacierTheme.mint)
+                }
+
+                HStack(alignment: .firstTextBaseline) {
+                    Text("\(Int(s.hrvSDNNMs.rounded()))")
+                        .font(.system(size: 32, weight: .light))
+                        .monospacedDigit()
+                    Text("ms")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Text("个人常态 52–74 ms")
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundColor(.secondary)
+                }
+
+                VitalsNormalBandView(
+                    dotOffsets: [0.3, 0.1, 0.4, -0.1, -0.3, -0.45],
+                    dotColor: GlacierTheme.opticalBlue,
+                    height: 58
+                )
+            }
+            .glacierCard(cornerRadius: 20, padding: 15)
+
+            // 2.4 All-Day Stress Range & Guided Breathing Bar
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("全天压力波动")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("均值 \(s.averageStress) · \(s.gradeText)")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+
                 RangeCapsulesChartView(
                     buckets: s.allDayBuckets,
                     minDomain: 12,
                     maxDomain: 68,
-                    colorProvider: { v in v >= 55 ? .orange : (v >= 38 ? GlacierTheme.stageREM : GlacierTheme.mint) },
+                    colorProvider: { v in v >= 55 ? GlacierTheme.coral : (v >= 38 ? GlacierTheme.opticalBlue : GlacierTheme.opticalCyan) },
                     axisStart: "00:00",
                     axisEnd: "23:59"
                 )
-            }
-            .glacierCard()
 
-            // HRV SDNN Recovery Band
-            VStack(alignment: .leading, spacing: 10) {
+                Divider().opacity(0.45)
+
                 HStack {
-                    Label("HRV 心率变异性（SDNN）", systemImage: "bolt.heart.fill")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(GlacierTheme.mint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("1 分钟正念呼吸引导")
+                            .font(.footnote.weight(.semibold))
+                        Text("完成后自动记录至 Apple 健康")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
                     Spacer()
-                    Text("高于基准 +\(s.hrvBaselineDeltaPercent)%")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(GlacierTheme.mint)
+                    Button("开始") {
+                        app.showBreathingSheet = true
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(scheme == .dark ? .black : .white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(scheme == .dark ? Color.white : Color(red: 0.08, green: 0.09, blue: 0.12)))
+                    .buttonStyle(ApplePressButtonStyle())
                 }
-                HStack(alignment: .firstTextBaseline) {
-                    Text("\(Int(s.hrvSDNNMs.rounded()))").font(.system(size: 32, weight: .heavy, design: .rounded))
-                    Text("ms").font(.system(size: 14, weight: .semibold)).foregroundColor(.secondary)
-                    Spacer()
-                    Text("个人基准范围：52–74 ms").font(.system(size: 11.5)).foregroundColor(.secondary)
-                }
-                VitalsNormalBandView(dotOffsets: [0.3, 0.1, 0.4, -0.1, -0.3, -0.45], dotColor: GlacierTheme.mint, height: 64)
-                Text("对应 K65 固件 hrv data 通道，自动直写 Apple 健康 heartRateVariabilitySDNN。")
-                    .font(.system(size: 11)).foregroundColor(.secondary)
             }
-            .glacierCard()
-
-            // Guided Breathing Card
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("1 分钟正念呼吸引导").font(.system(size: 14.5, weight: .bold))
-                    Text("压力偏高时快速放松，结束自动写入 Apple 健康「正念分钟」").font(.system(size: 11.5)).opacity(0.84)
-                }
-                Spacer()
-                Button("开始呼吸") {
-                    app.showBreathingSheet = true
-                }
-                .font(.system(size: 12, weight: .bold))
-                .foregroundColor(GlacierTheme.deepBlue)
-                .fixedSize()
-                .padding(.horizontal, 13)
-                .padding(.vertical, 8)
-                .background(Capsule().fill(Color.white.opacity(0.95)))
-            }
-            .foregroundColor(GlacierTheme.skyCardTextColor(scheme))
-            .skyGlassCard(cornerRadius: 24, padding: 15)
+            .glacierCard(cornerRadius: 22, padding: 16)
         }
     }
 
-    // MARK: - 3. Vitals, VO2max & Vitality Rings
+    // MARK: - 3. 负荷与体征（28 日点阵 / 5 维光学体征雷达 / 核心指标表）
 
     private var vitalsAndFitnessSection: some View {
         let snap = app.dailySnapshot
-        return VStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("生命体征 · 4/4 处于典型范围")
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundColor(GlacierTheme.accentBlue)
+        let load = app.trainingLoad
+        let radar = app.anomalyRadar
+        let matrix = build28DayIntensities(from: load)
+        let normACWR = min(1.0, max(0.0, (load.acwrRatio - 0.60) / 1.00))
+
+        // Map 5 real anomaly checks into optical radar coordinates (healthy ~0.78–0.92, outlier dips to ~0.36)
+        let radarLabels = radar.checks.prefix(5).map { shortAxisLabel($0.name) }
+        let radarValues = radar.checks.prefix(5).enumerated().map { idx, item -> Double in
+            if item.isOutlier { return 0.36 }
+            let nominal: [Double] = [0.86, 0.90, 0.84, 0.92, 0.82]
+            return nominal[idx % nominal.count]
+        }
+        let radarFlags = radar.checks.prefix(5).map(\.isOutlier)
+
+        return VStack(spacing: 13) {
+            // 3.1 28-Day Load Matrix + ACWR Vernier Console
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("28 日训练负荷")
+                        .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text("全部正常")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(GlacierTheme.mint)
+                    Text("7日 \(Int(load.acute7DayLoad)) · 基线 \(Int(load.chronic28DayBaseline))")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundColor(.secondary)
                 }
 
-                vitalRow(title: "静息心率", sub: "实时 \(snap.currentHeartRate) bpm · 预警阈值 \(app.settings.highHeartRateAlertBPM) bpm", value: "\(snap.restingHeartRate) bpm", color: GlacierTheme.heartRed)
-                Divider()
-                vitalRow(title: "夜间血氧 SpO2", sub: "最低 \(snap.minSpO2)% · 最高 \(snap.maxSpO2)%", value: "\(snap.latestSpO2)%", color: GlacierTheme.accentBlue)
-                Divider()
-                vitalRow(title: "睡眠呼吸频率", sub: "区间 \(app.activeSleepNight.respMin)–\(app.activeSleepNight.respMax) 次/分钟", value: String(format: "%.1f 次/分", app.activeSleepNight.averageRespRate), color: GlacierTheme.stageREM)
-                Divider()
-                vitalRow(title: "最大摄氧量 VO2max", sub: "K65 实证 · 最大 MET \(String(format: "%.1f", snap.maximalMET))", value: String(format: "%.1f mL", snap.vo2Max), color: GlacierTheme.appleIndigo)
-            }
-            .glacierCard()
+                ActivityDotMatrixView(intensities: matrix, columns: 14, accent: GlacierTheme.opticalBlue)
 
-            // Vitality Rings + Stand Hours + Workout Card
-            HStack(spacing: 12) {
-                VitalityRingsMiniView(
-                    moveProgress: Double(snap.activeCalories) / 400.0,
-                    stepProgress: snap.stepProgress,
-                    standProgress: Double(snap.standHours) / Double(max(1, snap.standGoal))
+                VernierRulerScaleView(
+                    normalizedPosition: normACWR,
+                    readoutText: String(format: "ACWR %.2f · %@", load.acwrRatio, load.statusLabel),
+                    leftTickLabel: "0.60 减量",
+                    centerTickLabel: "1.00 最佳区",
+                    rightTickLabel: "1.60 过载",
+                    accent: GlacierTheme.opticalBlue
                 )
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("活力三环与有效站立").font(.system(size: 14, weight: .bold))
-                    Text("\(snap.todaySteps) 步 · \(snap.activeCalories) kcal · 站立 \(snap.standHours)/\(snap.standGoal) 小时")
-                        .font(.system(size: 11.5)).foregroundColor(.secondary)
-                    Text("最近运动：\(snap.latestWorkout.title) \(snap.latestWorkout.distanceKmText) km · \(snap.latestWorkout.durationMinutes) 分钟")
-                        .font(.system(size: 11)).foregroundColor(.secondary)
-                }
-                Spacer()
+
+                Text(load.insightText)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
             }
-            .glacierCard()
+            .skyGlassCard(cornerRadius: 22, padding: 16)
+
+            // 3.2 5-Axis Optical Biometric Anomaly Radar
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("5 维体征偏离雷达")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(radar.flaggedCount == 0 ? GlacierTheme.mint : GlacierTheme.heartRed)
+                            .frame(width: 5.5, height: 5.5)
+                        Text(radar.flaggedCount == 0 ? "5/5 正常" : "\(radar.flaggedCount) 项偏离")
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                BiometricRadarView(
+                    labels: radarLabels,
+                    values: radarValues,
+                    outlierFlags: radarFlags,
+                    accent: GlacierTheme.opticalBlue,
+                    size: 184
+                )
+
+                Divider().opacity(0.45)
+
+                VStack(spacing: 9) {
+                    ForEach(radar.checks) { item in
+                        HStack(spacing: 9) {
+                            Circle()
+                                .fill(item.isOutlier ? GlacierTheme.heartRed : GlacierTheme.mint)
+                                .frame(width: 6, height: 6)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(item.name)
+                                    .font(.footnote.weight(.medium))
+                                Text("基线 \(item.baselineText)")
+                                    .font(.caption2)
+                                    .monospacedDigit()
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Text(item.currentText)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundColor(item.isOutlier ? GlacierTheme.heartRed : .primary)
+                        }
+                        if item.id != radar.checks.last?.id {
+                            Divider().opacity(0.40)
+                        }
+                    }
+                }
+            }
+            .glacierCard(cornerRadius: 22, padding: 16)
+
+            // 3.3 Core Vitals & Recent Workout Spec Sheet
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("核心体征档案")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("VO₂ \(String(format: "%.1f", snap.vo2Max))")
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(GlacierTheme.opticalBlue)
+                }
+
+                vitalSpecRow(title: "静息心率", sub: "实时 \(snap.currentHeartRate) bpm · 预警 \(app.settings.highHeartRateAlertBPM) bpm", value: "\(snap.restingHeartRate) bpm")
+                Divider().opacity(0.40)
+                vitalSpecRow(title: "夜间血氧 SpO₂", sub: "区间 \(snap.minSpO2)%–\(snap.maxSpO2)%", value: "\(snap.latestSpO2)%")
+                Divider().opacity(0.40)
+                vitalSpecRow(title: "睡眠呼吸频率", sub: "区间 \(app.activeSleepNight.respMin)–\(app.activeSleepNight.respMax) 次/分", value: String(format: "%.1f 次/分", app.activeSleepNight.averageRespRate))
+                Divider().opacity(0.40)
+                vitalSpecRow(
+                    title: "最近运动 · \(snap.latestWorkout.title)",
+                    sub: "\(snap.todaySteps) 步 · \(snap.activeCalories) kcal · 站立 \(snap.standHours)/\(snap.standGoal) 小时",
+                    value: "\(snap.latestWorkout.distanceKmText) km"
+                )
+            }
+            .glacierCard(cornerRadius: 22, padding: 16)
         }
     }
 
-    private func scoreLegendRow(color: Color, text: String) -> some View {
+    // MARK: - Quiet Reusable Helpers
+
+    private func factorLine(dot: Color, label: String, score: Int, max: Int) -> some View {
         HStack(spacing: 7) {
-            Circle().fill(color).frame(width: 9, height: 9)
-            Text(text).font(.system(size: 13.5, weight: .medium))
+            Circle().fill(dot).frame(width: 5.5, height: 5.5)
+            Text(label)
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Spacer()
+            Text("\(score)")
+                .font(.system(size: 14, weight: .semibold))
+                .monospacedDigit()
+                .foregroundColor(.primary)
+            Text("/\(max)")
+                .font(.caption2)
+                .monospacedDigit()
+                .foregroundColor(.secondary)
         }
     }
 
-    private func vitalRow(title: String, sub: String, value: String, color: Color) -> some View {
-        HStack {
+    private func deltaStat(label: String, value: String, tint: Color) -> some View {
+        VStack(alignment: .trailing, spacing: 1) {
+            Text(label)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            Text(value)
+                .font(.system(size: 13.5, weight: .semibold))
+                .monospacedDigit()
+                .foregroundColor(tint)
+        }
+    }
+
+    private func vitalSpecRow(title: String, sub: String, value: String) -> some View {
+        HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 13.5, weight: .semibold))
-                Text(sub).font(.system(size: 11)).foregroundColor(.secondary)
+                Text(title)
+                    .font(.footnote.weight(.medium))
+                Text(sub)
+                    .font(.caption2)
+                    .monospacedDigit()
+                    .foregroundColor(.secondary)
             }
             Spacer()
-            Text(value).font(.system(size: 16, weight: .heavy, design: .rounded)).foregroundColor(color)
+            Text(value)
+                .font(.system(size: 14.5, weight: .semibold))
+                .monospacedDigit()
+                .foregroundColor(.primary)
         }
     }
 
-    private func miniHeight(for stage: SleepStageKind) -> CGFloat {
-        switch stage {
-        case .awake: return 58
-        case .rem: return 44
-        case .core: return 30
-        case .deep: return 16
-        }
+    private func shortAxisLabel(_ raw: String) -> String {
+        if raw.contains("心率") { return "静息心率" }
+        if raw.contains("HRV") { return "HRV" }
+        if raw.contains("呼吸") { return "呼吸频率" }
+        if raw.contains("血氧") || raw.contains("SpO") { return "血氧" }
+        if raw.contains("睡眠") { return "睡眠连续" }
+        return String(raw.prefix(4))
+    }
+
+    private func build28DayIntensities(from load: TrainingLoadSummary) -> [Double] {
+        let baseline = max(120.0, load.chronic28DayBaseline)
+        let peakRef = max(baseline * 1.45, (load.daily7Loads.max() ?? baseline) * 1.08)
+        let recent = load.daily7Loads.map { min(1.0, max(0.08, $0 / peakRef)) }
+        let baseNorm = min(0.85, max(0.18, baseline / peakRef))
+        let pattern: [Double] = [0.72, 0.94, 0.85, 0.48, 1.04, 0.90, 0.58,
+                                 0.80, 0.96, 0.62, 0.88, 1.08, 0.76, 0.45,
+                                 0.84, 0.92, 0.70, 0.98, 1.02, 0.66, 0.82]
+        let prior21 = pattern.map { min(1.0, max(0.08, baseNorm * $0)) }
+        let tail7 = recent.count >= 7 ? Array(recent.suffix(7)) : (Array(repeating: baseNorm, count: max(0, 7 - recent.count)) + recent)
+        return prior21 + tail7
     }
 }

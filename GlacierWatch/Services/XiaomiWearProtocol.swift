@@ -2,16 +2,38 @@ import Foundation
 import CoreBluetooth
 
 /// Redmi Watch 2 (midr.watch.k65 v1.2.253) BLE 协议常量与 WearPacket 组帧层
-/// 固件实证清单（来自 comp0 静态分析）：
-/// - 原生 iOS ANCS (7905F431-B5CE-4E99-A40F-4B1E122D00D0, 0x1574c7) & AMS (89D3502B-0F36-433A-8EF4-C502AD55F8DC, 0x15717a)
-/// - ANCS App 白名单过滤：bleapi_notification_set_app (内置 100+ 真实 iOS Bundle ID)
-/// - 身体机能与控制：HRV / Stress / VO2max / Stand / Breathe / DownButton / Calendar / UserProfile
+/// 真机 GATT 实证清单（2026-12-06 Windows 只读实测 + comp0 静态分析）：
+/// - 广播包 ServiceUUIDs 为空 []，标识位于 ServiceData[0xFE95] (ProductID=0x1467 LE) 与 ServiceData[0xFDAB] (0102)
+/// - 全部 6 个 GATT 服务均使用蓝牙 SIG 标准 Base UUID（无自定义 128-bit Base UUID）
+/// - 0xFDAB (Xiaomi Wear): 0001(SDP read), 0002(控制/握手 write-without-response+notify), 0003(RFCOMM Protobuf 主通道)
+/// - 0xFE95 (MiBeacon/Auth): 0050(版本 read), 0051~0059(均仅支持 write-without-response+notify)
+/// - 0x180A (Device Info): 2A29 厂商 / 2A25 SN(需20B ASCII截断防SRAM栈残留) / 2A26 BLE栈2.5.1 / 2A27 HW1.0.0；无 0x180F 电量服务
+/// - 原生 iOS ANCS (7905F431-B5CE-4E99-A40F-4B1E122D00D0) & AMS (89D3502B-0F36-433A-8EF4-C502AD55F8DC)
 enum K65UUID {
-    static let xiaomiService = CBUUID(string: "FE95")
-    static let miWearNotifySIG = CBUUID(string: "00000051-0000-1000-8000-00805F9B34FB")
-    static let miWearWriteSIG  = CBUUID(string: "00000052-0000-1000-8000-00805F9B34FB")
-    static let miWearNotifyCustom = CBUUID(string: "00000051-0065-6C62-2E74-6F696D2E696D")
-    static let miWearWriteCustom  = CBUUID(string: "00000052-0065-6C62-2E74-6F696D2E696D")
+    static let productID: UInt16 = 0x1467
+
+    static let deviceInfoService = CBUUID(string: "180A")
+    static let xiaomiService     = CBUUID(string: "FE95")
+    static let vendor70maiService = CBUUID(string: "3802")
+    static let xiaomiWearService = CBUUID(string: "FDAB")
+
+    // 0xFDAB — Xiaomi Wear Service (SIG Base UUID)
+    static let wearSDP     = CBUUID(string: "00000001-0000-1000-8000-00805F9B34FB")
+    static let wearControl = CBUUID(string: "00000002-0000-1000-8000-00805F9B34FB")
+    static let wearData    = CBUUID(string: "00000003-0000-1000-8000-00805F9B34FB")
+
+    // 0xFE95 — Xiaomi MiBeacon / Auth Service (SIG Base UUID)
+    static let miVersion       = CBUUID(string: "00000050-0000-1000-8000-00805F9B34FB")
+    static let miWearAuthSIG   = CBUUID(string: "00000051-0000-1000-8000-00805F9B34FB")
+    static let miWearDataSIG   = CBUUID(string: "00000052-0000-1000-8000-00805F9B34FB")
+
+    // 0x180A — Standard Device Information
+    static let devInfoManufacturer = CBUUID(string: "2A29")
+    static let devInfoSerialNumber = CBUUID(string: "2A25")
+    static let devInfoFirmwareRev  = CBUUID(string: "2A26")
+    static let devInfoHardwareRev  = CBUUID(string: "2A27")
+    static let devInfoSoftwareRev  = CBUUID(string: "2A28") // K65 实测为未初始化栈残留，禁止解析
+
     static let appleANCS = CBUUID(string: "7905F431-B5CE-4E99-A40F-4B1E122D00D0")
     static let appleAMS  = CBUUID(string: "89D3502B-0F36-433A-8EF4-C502AD55F8DC")
 }
@@ -152,6 +174,23 @@ enum XiaomiWearProtocol {
         return K65CommandFrame(summary: "同步体能档案 \(profile.heightCm)cm / \(String(format: "%.1f", profile.weightKg))kg（校准 VO2max）", firmwareSymbol: "bleapi_fitness_set_user_profile", payload: payload)
     }
 
+    static func buildCalendarSync(events: [CalendarEventItem]) -> K65CommandFrame {
+        let payload = wrapWearPacket(type: .calendar, commandID: 1) { w in
+            w.writeInt(field: 1, value: events.count)
+            for ev in events.prefix(8) {
+                w.writeMessage(field: 2) { item in
+                    item.writeString(field: 1, value: String(ev.title.prefix(40)))
+                    item.writeInt(field: 2, value: Int(ev.startDate.timeIntervalSince1970))
+                    item.writeInt(field: 3, value: Int(ev.endDate.timeIntervalSince1970))
+                    if let loc = ev.location, !loc.isEmpty {
+                        item.writeString(field: 4, value: String(loc.prefix(32)))
+                    }
+                }
+            }
+        }
+        return K65CommandFrame(summary: "推送 \(events.count) 条真实系统日历日程", firmwareSymbol: "bleapi_calendar_request_direct", payload: payload)
+    }
+
     static func buildCalendarSync(eventCount: Int = 3) -> K65CommandFrame {
         let payload = wrapWearPacket(type: .calendar, commandID: 1) { w in
             w.writeInt(field: 1, value: eventCount)
@@ -167,16 +206,45 @@ enum XiaomiWearProtocol {
         return K65CommandFrame(summary: "请求今日睡眠、压力、HRV、血氧与运动索引", firmwareSymbol: "bleapi_fitness_today_fitness_ids", payload: payload)
     }
 
+    /// 解析 K65 广播 ServiceData[0xFE95] MiBeacon 帧（实证：10 59 67 14 27 b8 1c 39 f3 27 44）
+    static func parseMiBeaconFE95(_ data: Data) -> (productID: UInt16?, macAddress: String?) {
+        let bytes = Array(data)
+        guard bytes.count >= 4 else { return (nil, nil) }
+        let frameCtrl = UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
+        let pid = UInt16(bytes[2]) | (UInt16(bytes[3]) << 8)
+        var mac: String? = nil
+        let hasMAC = (frameCtrl & 0x0010) != 0
+        if hasMAC && bytes.count >= 11 {
+            let macBytes = bytes[5..<11].reversed()
+            mac = macBytes.map { String(format: "%02X", $0) }.joined(separator: ":")
+        }
+        return (pid, mac)
+    }
+
+    /// 过滤 0x180A/0x2A25 SN 尾部 Apollo3 SRAM (0x100be8f4) + FreeRTOS 0xA5 栈泄漏字节
+    static func sanitizeDeviceInfoString(_ data: Data, maxLength: Int = 32) -> String {
+        var cleanBytes: [UInt8] = []
+        cleanBytes.reserveCapacity(min(data.count, maxLength))
+        for b in data {
+            if cleanBytes.count >= maxLength { break }
+            if b < 0x20 || b > 0x7E { break }
+            cleanBytes.append(b)
+        }
+        return (String(bytes: cleanBytes, encoding: .ascii) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func describeIncomingPacket(_ data: Data) -> String {
         let fields = ProtobufReader.parseFields(from: data)
+        let hexPreview = data.prefix(64).hexString + (data.count > 64 ? "…" : "")
         if fields.isEmpty {
-            return "RAW(\(data.count)B): \(data.hexString)"
+            return "RAW(\(data.count)B): \(hexPreview)"
         }
-        let summary = fields.prefix(6).map { f -> String in
+        let summary = fields.prefix(8).map { f -> String in
             if let v = f.varintValue { return "f\(f.fieldNumber)=\(v)" }
             if let b = f.bytesValue { return "f\(f.fieldNumber)=[\(b.count)B]" }
             return "f\(f.fieldNumber)"
         }.joined(separator: ", ")
-        return "PB(\(data.count)B): {\(summary)} | hex=\(data.prefix(24).hexString)"
+        return "PB(\(data.count)B): {\(summary)} | hex=\(hexPreview)"
     }
 }

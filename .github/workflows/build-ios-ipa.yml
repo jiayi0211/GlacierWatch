@@ -77,6 +77,14 @@ jobs:
           APP_FULL="build-full/Build/Products/${CONFIG}-iphoneos/GlacierWatch.app"
           EXT_BIN="$APP_FULL/PlugIns/MessageFilterExtension.appex/MessageFilterExtension"
           test -d "$APP_FULL"
+
+          # 先产出纯净无 ldid 污染的 Unsigned IPA，供 Windows rcodesign / zsign + 付费个人证书直接重签
+          mkdir -p dist-unsigned/Payload
+          cp -R "$APP_FULL" dist-unsigned/Payload/
+          rm -rf dist-unsigned/Payload/GlacierWatch.app/_CodeSignature
+          rm -rf dist-unsigned/Payload/GlacierWatch.app/PlugIns/MessageFilterExtension.appex/_CodeSignature
+          (cd dist-unsigned && zip -qry "../GlacierWatch-Full-HealthKit-Unsigned.ipa" Payload)
+
           if [ -f "$EXT_BIN" ]; then
             ldid -SMessageFilterExtension/MessageFilterExtension.entitlements "$EXT_BIN"
           fi
@@ -84,10 +92,11 @@ jobs:
 
           mkdir -p dist-full/Payload
           cp -R "$APP_FULL" dist-full/Payload/
+          mv GlacierWatch-Full-HealthKit-Unsigned.ipa dist-full/
           cd dist-full
           zip -qry "GlacierWatch-Full-HealthKit.ipa" Payload
           cp "GlacierWatch-Full-HealthKit.ipa" "GlacierWatch-Full-HealthKit.tipa"
-          ls -lh "GlacierWatch-Full-HealthKit.ipa"
+          ls -lh "GlacierWatch-Full-HealthKit-Unsigned.ipa" "GlacierWatch-Full-HealthKit.ipa"
 
       - name: Upload i4Tools FreeSign IPA
         uses: actions/upload-artifact@v4
