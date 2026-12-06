@@ -78,6 +78,12 @@ jobs:
           EXT_BIN="$APP_FULL/PlugIns/MessageFilterExtension.appex/MessageFilterExtension"
           test -d "$APP_FULL"
 
+          # 严格校验编译后的 Info.plist 保留全部隐私权限、后台定位/蓝牙和短信过滤扩展声明（防止 XcodeGen 覆盖）
+          plutil -p "$APP_FULL/Info.plist" | grep -q "NSHealthShareUsageDescription"
+          plutil -p "$APP_FULL/Info.plist" | grep -q "NSBluetoothAlwaysUsageDescription"
+          plutil -p "$APP_FULL/Info.plist" | grep -q "location"
+          plutil -p "$APP_FULL/PlugIns/MessageFilterExtension.appex/Info.plist" | grep -q "com.apple.identitylookup.message-filter"
+
           # 先产出纯净无 ldid 污染的 Unsigned IPA，供 Windows rcodesign / zsign + 付费个人证书直接重签
           mkdir -p dist-unsigned/Payload
           cp -R "$APP_FULL" dist-unsigned/Payload/

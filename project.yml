@@ -40,13 +40,11 @@ targets:
       - path: GlacierWatch
         excludes:
           - "**/*.md"
+          - "Resources/Info.plist"
+          - "Resources/*.entitlements"
       - path: Shared
     dependencies:
       - target: MessageFilterExtension
-    info:
-      path: GlacierWatch/Resources/Info.plist
-    entitlements:
-      path: GlacierWatch/Resources/GlacierWatch.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.supercaps2.magic
@@ -67,9 +65,9 @@ targets:
       - path: GlacierWatch
         excludes:
           - "**/*.md"
+          - "Resources/Info.plist"
+          - "Resources/*.entitlements"
       - path: Shared
-    info:
-      path: GlacierWatch/Resources/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.glacierwatch.k65freesign
@@ -93,11 +91,10 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - path: MessageFilterExtension
+        excludes:
+          - "Info.plist"
+          - "*.entitlements"
       - path: Shared
-    info:
-      path: MessageFilterExtension/Info.plist
-    entitlements:
-      path: MessageFilterExtension/MessageFilterExtension.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.supercaps2.magic.msgfilter
