@@ -146,7 +146,13 @@ struct TransitReminderSheet: View {
             header: Text("骑行纯手表静默模式"),
             footer: Text("开启后：蓝牙加密直推手表屏幕卡片，无需锁屏、不在手机弹横幅；骑车挂手机在车把或揣兜里时，仅 Redmi Watch 2 震动亮屏显示箭头与路名。")
         ) {
-            Toggle("仅推手表震动亮屏（手机零弹窗·骑行推荐）", isOn: $app.navigation.watchOnlySilentOnPhone)
+            Toggle(
+                "仅推手表震动亮屏（手机零弹窗·骑行推荐）",
+                isOn: Binding(
+                    get: { app.navigation.watchOnlySilentOnPhone },
+                    set: { app.navigation.watchOnlySilentOnPhone = $0 }
+                )
+            )
                 .tint(GlacierTheme.mint)
                 .font(.subheadline.weight(.semibold))
         }
