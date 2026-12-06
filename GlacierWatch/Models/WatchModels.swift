@@ -49,15 +49,15 @@ enum HealthDataSource: Equatable {
         switch self {
         case .demoPreview: return "预览"
         case .appleHealthHistory: return "健康实测"
-        case .watchBLELive: return "手表直连"
+        case .watchBLELive: return "手表实时"
         }
     }
 
     var descriptionText: String {
         switch self {
-        case .demoPreview: return "本地预览数据 · 点右上角可读取 Apple 健康实测"
+        case .demoPreview: return "本地预览数据 · 点一键同步可直拉手表与健康实测"
         case .appleHealthHistory: return "已接入 Apple 健康真实历史（驱动身体电量与负荷）"
-        case .watchBLELive: return "Redmi Watch 2 蓝牙直连实时数据"
+        case .watchBLELive: return "Redmi Watch 2 加密蓝牙直连实时数据"
         }
     }
 }
@@ -69,6 +69,7 @@ enum WatchConnectionPhase: Equatable {
     case connecting
     case authenticating
     case connected
+    case authenticated
 
     var title: String {
         switch self {
@@ -76,37 +77,44 @@ enum WatchConnectionPhase: Equatable {
         case .disconnected: return "未连接手表"
         case .scanning: return "正在扫描 Redmi Watch 2…"
         case .connecting: return "正在建立蓝牙连接…"
-        case .authenticating: return "正在执行 miwear-auth 握手…"
-        case .connected: return "已连接 · ANCS / AMS 就绪"
+        case .authenticating: return "正在执行 miwear-auth 双向加密握手…"
+        case .connected: return "蓝牙已连 · 等待加密认证"
+        case .authenticated: return "已加密直连 · 电量/震动/表盘/导航全通"
         }
     }
 
-    var isLiveConnected: Bool { self == .connected || self == .authenticating }
+    var isLiveConnected: Bool {
+        self == .connected || self == .authenticating || self == .authenticated
+    }
+
+    var isEncryptedReady: Bool {
+        self == .authenticated
+    }
 }
 
 enum K65WriteChannel: String, CaseIterable, Identifiable, Codable {
+    case fe95Data0052
+    case fe95Auth0051
     case fdabData0003
     case fdabControl0002
-    case fe95Auth0051
-    case fe95Data0052
 
     var id: String { rawValue }
 
     var shortLabel: String {
         switch self {
+        case .fe95Data0052: return "FE95/0052"
+        case .fe95Auth0051: return "FE95/0051"
         case .fdabData0003: return "FDAB/0003"
         case .fdabControl0002: return "FDAB/0002"
-        case .fe95Auth0051: return "FE95/0051"
-        case .fe95Data0052: return "FE95/0052"
         }
     }
 
     var displayName: String {
         switch self {
-        case .fdabData0003: return "FDAB/0003 · Wear RFCOMM 主通道"
-        case .fdabControl0002: return "FDAB/0002 · Wear 控制/握手"
-        case .fe95Auth0051: return "FE95/0051 · Mi 控制/认证"
-        case .fe95Data0052: return "FE95/0052 · Mi 数据通道"
+        case .fe95Data0052: return "FE95/0052 · Xiaomi V1 加密命令主写通道"
+        case .fe95Auth0051: return "FE95/0051 · Xiaomi V1 响应通知/ACK通道"
+        case .fdabData0003: return "FDAB/0003 · Wear RFCOMM 通道"
+        case .fdabControl0002: return "FDAB/0002 · Wear 控制通道"
         }
     }
 }
@@ -114,22 +122,43 @@ enum K65WriteChannel: String, CaseIterable, Identifiable, Codable {
 struct WatchHardwareInfo: Equatable {
     var manufacturer: String?
     var serialNumber: String?
+    var firmwareVersion: String?
+    var modelCode: String?
     var bleStackRevision: String?
     var hardwareRevision: String?
     var miServiceVersionHex: String?
     var wearSDPHex: String?
     var macAddress: String?
     var productID: UInt16?
+    var isCharging: Bool = false
+    var isWorn: Bool? = nil
 
     var hasAnyInfo: Bool {
-        manufacturer != nil || serialNumber != nil || bleStackRevision != nil || hardwareRevision != nil || miServiceVersionHex != nil || wearSDPHex != nil || macAddress != nil
+        manufacturer != nil || serialNumber != nil || firmwareVersion != nil || bleStackRevision != nil || hardwareRevision != nil || miServiceVersionHex != nil || wearSDPHex != nil || macAddress != nil
     }
 
     var compactBadgeText: String {
+        if let fw = firmwareVersion, !fw.isEmpty {
+            return "v\(fw)"
+        }
         if let ble = bleStackRevision, !ble.isEmpty {
             return "BLE \(ble)"
         }
         return "v1.2.253"
+    }
+}
+
+/// 从 Redmi Watch 2 真机实时读取的表盘条目 (`XiaomiWatchfaceService` type=4, subtype=0)
+struct InstalledWatchfaceItem: Identifiable, Codable, Equatable {
+    let id: String
+    var name: String
+    var isActive: Bool
+    var canDelete: Bool
+
+    var displayTitle: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return "表盘 #\(id.suffix(6))"
     }
 }
 
@@ -189,7 +218,7 @@ struct UserBodyProfile: Codable, Equatable {
 
 /// 经 K65 官方固件 comp0 实证提取的真实 iOS ANCS App Bundle ID 清单
 struct NotificationAppRule: Identifiable, Codable, Equatable {
-    let id: String // Real iOS Bundle ID matched by K65 ANCS
+    let id: String
     var displayName: String
     var isAllowed: Bool
     var isEssential: Bool
@@ -256,7 +285,6 @@ struct WatchSettings: Codable, Equatable {
     var sideButtonShortcut: SideButtonShortcut = .workout
     var bodyProfile: UserBodyProfile = UserBodyProfile()
 
-    // 智能本地提醒（经 iOS ANCS 震动手表）
     var disconnectAlertEnabled: Bool = true
     var bedtimeReminderEnabled: Bool = false
     var bedtimeReminderHour: Int = 23
@@ -373,7 +401,6 @@ struct BLELogEntry: Identifiable, Equatable {
     }
 }
 
-/// T-01 真机校准用：K65 表内 sleep_stage 整数 -> 规范睡眠分期动态映射表
 struct SleepStageEnumMapping: Codable, Equatable {
     var deepRawValue: Int = 2
     var coreRawValue: Int = 3

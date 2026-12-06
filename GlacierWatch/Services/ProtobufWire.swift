@@ -13,6 +13,16 @@ struct ProtobufWriter {
         writeVarint(field: field, value: UInt64(bitPattern: Int64(value)))
     }
 
+    mutating func writeUInt32(field: UInt32, value: UInt32) {
+        writeVarint(field: field, value: UInt64(value))
+    }
+
+    /// Protobuf sint32 ZigZag 编码（用于 WeatherUnitValue.value 温度与 TimeZone 偏移）
+    mutating func writeSint32(field: UInt32, value: Int32) {
+        let zigzag = UInt32(bitPattern: (value << 1) ^ (value >> 31))
+        writeVarint(field: field, value: UInt64(zigzag))
+    }
+
     mutating func writeBool(field: UInt32, value: Bool) {
         writeVarint(field: field, value: value ? 1 : 0)
     }
@@ -58,6 +68,44 @@ struct ProtobufField {
     let wireType: UInt8
     let varintValue: UInt64?
     let bytesValue: Data?
+}
+
+extension Array where Element == ProtobufField {
+    func uint32(_ field: UInt32) -> UInt32? {
+        guard let v = first(where: { $0.fieldNumber == field })?.varintValue else { return nil }
+        return UInt32(truncatingIfNeeded: v)
+    }
+
+    func int(_ field: UInt32) -> Int? {
+        guard let v = first(where: { $0.fieldNumber == field })?.varintValue else { return nil }
+        return Int(truncatingIfNeeded: Int64(bitPattern: v))
+    }
+
+    func bool(_ field: UInt32) -> Bool? {
+        guard let v = first(where: { $0.fieldNumber == field })?.varintValue else { return nil }
+        return v != 0
+    }
+
+    func bytes(_ field: UInt32) -> Data? {
+        first(where: { $0.fieldNumber == field && $0.wireType == 2 })?.bytesValue
+    }
+
+    func string(_ field: UInt32) -> String? {
+        guard let d = bytes(field) else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+
+    func nested(_ field: UInt32) -> [ProtobufField]? {
+        guard let d = bytes(field) else { return nil }
+        return ProtobufReader.parseFields(from: d)
+    }
+
+    func allNested(_ field: UInt32) -> [[ProtobufField]] {
+        filter { $0.fieldNumber == field && $0.wireType == 2 }.compactMap { item in
+            guard let d = item.bytesValue else { return nil }
+            return ProtobufReader.parseFields(from: d)
+        }
+    }
 }
 
 enum ProtobufReader {
