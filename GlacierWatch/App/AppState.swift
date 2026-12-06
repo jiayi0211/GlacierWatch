@@ -30,6 +30,7 @@ final class AppState: ObservableObject {
     @Published var isSyncingBLE: Bool = false
     @Published var isSyncingHealthKit: Bool = false
     @Published var isReadingHealthKit: Bool = false
+    @Published var isFindingWatch: Bool = false
     @Published var healthDataSource: HealthDataSource = .demoPreview
     @Published var lastSyncText: String = "点击「一键同步手表」拉取真机实时数据"
     @Published var logs: [BLELogEntry] = []
@@ -60,6 +61,9 @@ final class AppState: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
     private var toastDismissTask: Task<Void, Never>?
+    private var findWatchStopTask: Task<Void, Never>?
+    private var activeNavCardID: UInt32 = 9527
+    private var pendingWatchfaceSwitchIndex: Int? = nil
 
     private static let shortTimeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -90,21 +94,28 @@ final class AppState: ObservableObject {
         transit.bindNotificationService(notifications)
         navigation.bindNotificationService(notifications)
 
-        // 骑行转向导航：通过加密 BLE 先清除上一条 (7,1) 再直推新转向卡片 (7,0)，点亮震动手表且手机零弹窗！
+        // 骑行转向导航：递增卡片 UID 先清除上一条 (7,1) 再双格式直推新转向卡片 (7,0)，确保每次必震动亮屏且手机零弹窗！
         navigation.onPushTurnToWatchBLE = { [weak self] direction, headline, detail in
             guard let self else { return false }
-            let clearCmd = XiaomiWearProtocol.buildDismissWatchNavigationCard(id: 9527)
-            let pushCmd = XiaomiWearProtocol.buildDirectWatchNavigationCard(
-                id: 9527,
+            let prevID = self.activeNavCardID
+            let nextID: UInt32 = prevID >= 9590 ? 9527 : (prevID + 1)
+            self.activeNavCardID = nextID
+
+            var frames: [K65CommandFrame] = []
+            frames.append(contentsOf: XiaomiWearProtocol.buildDismissWatchNavigationPair(id: prevID))
+            frames.append(contentsOf: XiaomiWearProtocol.buildDirectWatchNavigationPair(
+                id: nextID,
                 title: "\(direction.arrowEmoji) \(headline)",
                 body: detail
-            )
-            self.ble.enqueueCommands([clearCmd, pushCmd])
-            return self.ble.connectionPhase.isLiveConnected
+            ))
+            frames.append(XiaomiWearProtocol.buildNavigationMotorPulse())
+            self.ble.enqueueCommands(frames)
+            return self.ble.connectionPhase.isLiveConnected || KeychainStore.loadAuthKey() != nil
         }
 
         navigation.onClearTurnOnWatchBLE = { [weak self] in
-            self?.ble.sendCommand(XiaomiWearProtocol.buildDismissWatchNavigationCard(id: 9527))
+            guard let self else { return }
+            self.ble.enqueueCommands(XiaomiWearProtocol.buildDismissWatchNavigationPair(id: self.activeNavCardID))
         }
 
         navigation.onNavEvent = { [weak self] msg in
@@ -119,14 +130,13 @@ final class AppState: ObservableObject {
                 self.haptic(.heavy)
                 let msg = dist != nil ? "已接近「\(destination)」(\(dist!)m)，准备下车刷表内交通卡！" : "「\(destination)」到站提醒触发，请准备下车！"
                 self.appendLog(.info, "坐车到站提醒：\(msg)")
-                // 同时通过加密 BLE 推一条强震到站卡片
-                let card = XiaomiWearProtocol.buildDirectWatchNavigationCard(
-                    id: 9528,
+                let cards = XiaomiWearProtocol.buildDirectWatchNavigationPair(
+                    id: 9601,
                     title: "🚇 即将到站 · \(destination)",
                     body: msg,
                     appName: "到站提醒"
                 )
-                self.ble.sendCommand(card)
+                self.ble.enqueueCommands(cards)
                 self.showToast(msg, icon: "tram.fill")
             }
         }
@@ -173,7 +183,7 @@ final class AppState: ObservableObject {
             lastSyncText = "手表实时 \(nowStr) · 电量 \(level)%\(chargeTag)"
 
         case .basicDeviceState(let isCharging, let batteryLevel, _, _):
-            if let lvl = batteryLevel {
+            if let lvl = batteryLevel, lvl > 0 {
                 var snap = dailySnapshot
                 snap.batteryPercent = max(0, min(100, lvl))
                 snap.hasRealBatteryTelemetry = true
@@ -223,6 +233,24 @@ final class AppState: ObservableObject {
         case .watchfaceList(let items):
             if let active = items.first(where: \.isActive) {
                 lastSyncText = "手表实时 \(nowStr) · 当前表盘「\(active.displayTitle)」"
+            }
+            if let req = pendingWatchfaceSwitchIndex, !items.isEmpty {
+                pendingWatchfaceSwitchIndex = nil
+                let chosenIdx: Int
+                if req < 0 {
+                    let cur = items.firstIndex(where: \.isActive) ?? 0
+                    chosenIdx = (cur + 1) % items.count
+                } else {
+                    chosenIdx = req % items.count
+                }
+                selectInstalledWatchface(items[chosenIdx])
+            }
+
+        case .callControlFromWatch:
+            if isFindingWatch {
+                isFindingWatch = false
+                findWatchStopTask?.cancel()
+                showToast("已在手表端停止寻表震动", icon: "checkmark.circle.fill")
             }
 
         default:
@@ -373,12 +401,17 @@ final class AppState: ObservableObject {
     }
 
     func selectWatchFace(_ style: WatchFaceStyle) {
-        haptic(.light)
+        haptic(.medium)
         selectedWatchFace = style
-        if ble.installedWatchfaces.isEmpty {
-            ble.sendCommand(XiaomiWearProtocol.buildSetWatchFace(style))
+        let styleIdx = WatchFaceStyle.allCases.firstIndex(of: style) ?? 0
+        if !ble.installedWatchfaces.isEmpty {
+            let target = ble.installedWatchfaces[styleIdx % ble.installedWatchfaces.count]
+            selectInstalledWatchface(target)
+        } else {
+            pendingWatchfaceSwitchIndex = styleIdx
+            ble.sendCommand(XiaomiWearProtocol.buildWatchfaceListQuery())
+            showToast("正在读取真表表盘并切换…", icon: "applewatch")
         }
-        showToast("已切换预览外观：\(style.displayName)", icon: "applewatch")
     }
 
     func cycleWatchFace() {
@@ -390,25 +423,51 @@ final class AppState: ObservableObject {
             haptic(.medium)
             let activeIdx = ble.installedWatchfaces.firstIndex(where: \.isActive) ?? 0
             let nextIdx = (activeIdx + 1) % ble.installedWatchfaces.count
-            let target = ble.installedWatchfaces[nextIdx]
-            selectInstalledWatchface(target)
+            selectInstalledWatchface(ble.installedWatchfaces[nextIdx])
         } else {
-            haptic(.light)
-            ble.sendCommand(XiaomiWearProtocol.buildSetWatchFace(selectedWatchFace))
-            showToast("已切换表盘：\(selectedWatchFace.displayName)", icon: "applewatch")
+            haptic(.medium)
+            pendingWatchfaceSwitchIndex = -1
+            ble.sendCommand(XiaomiWearProtocol.buildWatchfaceListQuery())
+            showToast("正在读取真表表盘列表并自动切换…", icon: "applewatch")
         }
     }
 
     func triggerFindWatch() {
-        haptic(.medium)
-        ble.sendCommand(XiaomiWearProtocol.buildFindWatch(ring: true))
-        showToast("已发送找手表强震响铃指令", icon: "bell.and.waves.left.and.right.fill")
+        if isFindingWatch {
+            stopFindWatch()
+            return
+        }
+        haptic(.heavy)
+        isFindingWatch = true
+        var frames: [K65CommandFrame] = [
+            XiaomiWearProtocol.buildDirectMotorVibrationBurst(),
+            XiaomiWearProtocol.buildFindWatch(ring: true)
+        ]
+        frames.append(contentsOf: XiaomiWearProtocol.buildFindWatchIncomingCallAlertFrames(ring: true))
+        ble.enqueueCommands(frames)
+        showToast("手表正在强震亮屏（再点一次或点表屏即可停止）", icon: "bell.and.waves.left.and.right.fill")
+
+        findWatchStopTask?.cancel()
+        findWatchStopTask = Task {
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            if !Task.isCancelled && self.isFindingWatch {
+                self.stopFindWatch(silentToast: true)
+            }
+        }
     }
 
-    func stopFindWatch() {
+    func stopFindWatch(silentToast: Bool = false) {
         haptic(.light)
-        ble.sendCommand(XiaomiWearProtocol.buildFindWatch(ring: false))
-        showToast("已停止找手表震动", icon: "bell.slash.fill")
+        isFindingWatch = false
+        findWatchStopTask?.cancel()
+        var frames: [K65CommandFrame] = [
+            XiaomiWearProtocol.buildFindWatch(ring: false)
+        ]
+        frames.append(contentsOf: XiaomiWearProtocol.buildFindWatchIncomingCallAlertFrames(ring: false))
+        ble.enqueueCommands(frames)
+        if !silentToast {
+            showToast("已停止找手表震动", icon: "bell.slash.fill")
+        }
     }
 
     func triggerRemoteCamera() {
@@ -499,16 +558,17 @@ final class AppState: ObservableObject {
 
     func triggerTestANCSWatchNotification() {
         haptic(.medium)
-        if ble.connectionPhase.isLiveConnected {
-            let clearCmd = XiaomiWearProtocol.buildDismissWatchNavigationCard(id: 9529)
-            let pushCmd = XiaomiWearProtocol.buildDirectWatchNavigationCard(
-                id: 9529,
+        if ble.connectionPhase.isLiveConnected || KeychainStore.loadAuthKey() != nil {
+            var frames: [K65CommandFrame] = [XiaomiWearProtocol.buildDirectMotorVibrationBurst()]
+            frames.append(contentsOf: XiaomiWearProtocol.buildDismissWatchNavigationPair(id: 9602))
+            frames.append(contentsOf: XiaomiWearProtocol.buildDirectWatchNavigationPair(
+                id: 9602,
                 title: "GlacierWatch 加密直推测试",
                 body: "手表震动与自动亮屏已就绪（手机零弹窗打扰）",
                 appName: "GlacierWatch"
-            )
-            ble.enqueueCommands([clearCmd, pushCmd])
-            showToast("已加密直推测试卡片至手表，留意手腕震动", icon: "applewatch.radiowaves.left.and.right")
+            ))
+            ble.enqueueCommands(frames)
+            showToast("已加密直推测试卡片与震动脉冲至手表", icon: "applewatch.radiowaves.left.and.right")
             return
         }
         Task {

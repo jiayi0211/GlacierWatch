@@ -2,9 +2,9 @@ import Foundation
 import CoreBluetooth
 
 /// Redmi Watch 2 (`midr.watch.k65`) 完整 `XiaomiBleProtocolV1` L1 加密传输与自动握手管理器
-/// 对齐 `XiaomiCharacteristicV1.java` 与 `XiaomiBleProtocolV1.java`：
+/// 对齐 `XiaomiCharacteristicV1.java` 与 `MiProtocolV1.swift`：
 /// - `0xFE95 / 0x0052` (`txCharacteristic`)：Phone -> Watch 写入主通道 + Notify 接收手表 `00 00 03 00` / `00 00 01 xx` ACK
-/// - `0xFE95 / 0x0051` (`rxCharacteristic`)：Watch -> Phone 通知主通道 + Phone 向 `0051` 回写 `00 00 03 00` / `00 00 01 xx` ACK
+/// - `0xFE95 / 0x0051` (`rxCharacteristic`)：Watch -> Phone 通知主通道 + Phone 向 `0051` 回写 `00 00 03 00` / `00 00 01 xx` ACK（含 `00 00 01 05` 缺失分片重传请求）
 /// - `0xFE95 / 0x0053` (`activityCharacteristic`)：Activity 分片数据 Notify 通道 + L1 ACK 回写
 final class WatchBLEManager: NSObject, ObservableObject {
     @Published var bluetoothState: CBManagerState = .unknown
@@ -58,10 +58,12 @@ final class WatchBLEManager: NSObject, ObservableObject {
     private var currentTxChunkPayloadSize: Int = 242
     private var ackTimeoutWorkItem: DispatchWorkItem?
 
-    // L1 RX Multi-Packet Reassembly State (0x0051)
+    // L1 RX Multi-Packet Reassembly State (0x0051) + Missing Chunk NACK Retry
     private var rxExpectedEncrypted: Bool = true
     private var rxExpectedChunks: Int = 0
     private var rxChunks: [Int: Data] = [:]
+    private var rxChunkTimeoutWorkItem: DispatchWorkItem?
+    private var rxMissingRetryCount: Int = 0
 
     // L1 Activity Multi-Packet ACK State (0x0053)
     private var actExpectedChunks: Int = 0
@@ -76,10 +78,10 @@ final class WatchBLEManager: NSObject, ObservableObject {
         centralManager = CBCentralManager(delegate: self, queue: nil)
     }
 
-    // MARK: - Discovery & Connection (Zero Unbind / Safe for NFC Transit Cards)
+    // MARK: - Discovery & Auto-Connect (Zero Unbind / Safe for NFC Transit Cards)
 
     @discardableResult
-    func retrieveSystemConnectedWatches() -> Int {
+    func retrieveSystemConnectedWatches(autoConnectIfKeyPresent: Bool = false) -> Int {
         guard centralManager.state == .poweredOn else {
             onLog?(.warn, "系统蓝牙未开启或未授权 (state=\(centralManager.state.rawValue))")
             return 0
@@ -87,24 +89,40 @@ final class WatchBLEManager: NSObject, ObservableObject {
         let services = [K65UUID.xiaomiService, K65UUID.xiaomiWearService, K65UUID.deviceInfoService]
         let connected = centralManager.retrieveConnectedPeripherals(withServices: services)
         var added = 0
+        var preferredID: UUID? = nil
+
         for p in connected {
             let name = p.name ?? "已连系统设备 (\(p.identifier.uuidString.prefix(6)))"
             peripheralsByID[p.identifier] = p
+            let isWatch = name.localizedCaseInsensitiveContains("Redmi Watch")
+                || name.localizedCaseInsensitiveContains("Watch")
+                || name.localizedCaseInsensitiveContains("Xiaomi")
+            if isWatch && preferredID == nil {
+                preferredID = p.identifier
+            }
             let entry = DiscoveredWatch(
                 id: p.identifier,
                 name: name,
                 rssi: 0,
                 advertisesXiaomiService: true,
                 advertisesFDAB: true,
-                productID: name.localizedCaseInsensitiveContains("Redmi Watch 2") ? K65UUID.productID : nil,
+                productID: isWatch ? K65UUID.productID : nil,
                 macAddress: nil,
                 isSystemConnected: true
             )
             upsertDiscovered(entry)
             added += 1
         }
+
         if added > 0 {
             onLog?(.rx, "已从 iOS 共享 GATT 池零断连取回 \(added) 台系统已连手表")
+            if autoConnectIfKeyPresent,
+               !isUserInitiatedDisconnect,
+               activePeripheral == nil,
+               KeychainStore.loadAuthKey() != nil,
+               let targetID = preferredID ?? connected.first?.identifier {
+                connect(deviceID: targetID)
+            }
         } else {
             onLog?(.info, "系统 GATT 池暂未返回已连手表，可点击扫描或确认手表处于蓝牙连接状态")
         }
@@ -121,7 +139,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
         peripheralsByID.removeAll()
         connectionPhase = .scanning
 
-        _ = retrieveSystemConnectedWatches()
+        _ = retrieveSystemConnectedWatches(autoConnectIfKeyPresent: false)
 
         centralManager.scanForPeripherals(withServices: nil, options: [
             CBCentralManagerScanOptionAllowDuplicatesKey: false
@@ -147,6 +165,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
             onLog?(.warn, "未在扫描列表中找到目标设备")
             return
         }
+        isUserInitiatedDisconnect = false
         centralManager.stopScan()
         activePeripheral = peripheral
         activePeripheral?.delegate = self
@@ -207,11 +226,14 @@ final class WatchBLEManager: NSObject, ObservableObject {
             return
         }
 
-        // 重置 L1 状态并开启新一轮双向挑战
         cancelAckTimeout()
+        cancelRxChunkTimeout()
         waitingAck = false
         sendingChunked = false
         currentTxChunkStream = nil
+        rxExpectedChunks = 0
+        rxChunks.removeAll()
+
         pendingFrames.removeAll { !$0.requiresEncryption }
         if !pendingFrames.isEmpty {
             let carry = pendingFrames.filter(\.requiresEncryption)
@@ -247,16 +269,27 @@ final class WatchBLEManager: NSObject, ObservableObject {
     // MARK: - Command Dispatch & L1 Framing (`XiaomiCharacteristicV1`)
 
     func sendCommand(_ command: K65CommandFrame, channel: K65WriteChannel? = nil) {
-        // 若在协议实验室显式指定 FDAB 通道，则按裸帧写入供实验对比
         if let explicit = channel, (explicit == .fdabData0003 || explicit == .fdabControl0002) {
             sendRawFrameOnChannel(command, channel: explicit)
             return
         }
 
-        guard let peripheral = activePeripheral,
-              peripheral.state == .connected,
-              txCharacteristic != nil || channelCharacteristics[.fe95Data0052] != nil else {
-            onLog?(.tx, "[预览模拟 FE95/0052] \(command.firmwareSymbol) | \(command.summary)")
+        // 若尚未连接，尝试自动零断连取回系统已连手表并将指令放入握手后待发队列
+        if activePeripheral == nil || activePeripheral?.state != .connected {
+            if command.requiresEncryption && KeychainStore.loadAuthKey() != nil {
+                deferredEncryptedFrames.append(command)
+                if activePeripheral == nil {
+                    _ = retrieveSystemConnectedWatches(autoConnectIfKeyPresent: true)
+                }
+            }
+            onLog?(.tx, "[待连缓存/预览 FE95/0052] \(command.firmwareSymbol) | \(command.summary)")
+            return
+        }
+
+        guard txCharacteristic != nil || channelCharacteristics[.fe95Data0052] != nil else {
+            if command.requiresEncryption {
+                deferredEncryptedFrames.append(command)
+            }
             return
         }
 
@@ -322,7 +355,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
         }
 
         let cmd = pendingFrames.removeFirst()
-        let maxWrite = max(20, min(244, peripheral.maximumWriteValueLength(for: .withoutResponse)))
+        let maxWrite = max(20, min(509, peripheral.maximumWriteValueLength(for: .withoutResponse)))
 
         // 1. 明文单帧（握手 Step 1 & Step 2）：00 00 02 02 + plainProtobuf
         if !cmd.requiresEncryption {
@@ -350,7 +383,6 @@ final class WatchBLEManager: NSObject, ObservableObject {
         encryptedIndex &+= 1
 
         if encrypted.count + 6 <= maxWrite {
-            // 单帧加密包：00 00 02 01 <uint16_le(idx)> <ciphertext+4B_tag>
             var packet = Data([
                 0x00, 0x00, 0x02, 0x01,
                 UInt8(idx & 0xFF),
@@ -362,7 +394,6 @@ final class WatchBLEManager: NSObject, ObservableObject {
             peripheral.writeValue(packet, for: txChar, type: .withoutResponse)
             onLog?(.tx, "[FE95/0052 加密#\(idx)] \(cmd.summary) (\(packet.count)B)")
         } else {
-            // 超长自动分片发送：先前置 uint16_le(idx)，发 00 00 00 01 <totalChunks_le>，等 00 00 01 01 后发分片
             var stream = Data([UInt8(idx & 0xFF), UInt8((idx >> 8) & 0xFF)])
             stream.append(encrypted)
             let chunkPayloadSize = max(18, maxWrite - 2)
@@ -434,6 +465,45 @@ final class WatchBLEManager: NSObject, ObservableObject {
         ackTimeoutWorkItem = nil
     }
 
+    // MARK: - L1 RX Missing-Chunk NACK Recovery (`00 00 01 05 <missing_u16_le...>`)
+
+    private func scheduleRxChunkTimeout(on peripheral: CBPeripheral) {
+        cancelRxChunkTimeout()
+        let work = DispatchWorkItem { [weak self, weak peripheral] in
+            guard let self, let peripheral, peripheral.state == .connected else { return }
+            guard self.rxExpectedChunks > 0 else { return }
+            let missing = (1...self.rxExpectedChunks).filter { self.rxChunks[$0] == nil }
+            guard !missing.isEmpty else { return }
+
+            if self.rxMissingRetryCount >= 3 {
+                self.onLog?(.warn, "[FE95/0051] 分片重传已达上限，放弃本轮未完成分片 (\(self.rxChunks.count)/\(self.rxExpectedChunks))")
+                self.rxExpectedChunks = 0
+                self.rxChunks.removeAll()
+                self.rxMissingRetryCount = 0
+                return
+            }
+
+            self.rxMissingRetryCount += 1
+            let maxWrite = max(20, min(244, peripheral.maximumWriteValueLength(for: .withoutResponse)))
+            let maxCount = max(1, (maxWrite - 4) / 2)
+            var nack = Data([0x00, 0x00, 0x01, 0x05])
+            for m in missing.prefix(maxCount) {
+                let u = UInt16(m)
+                nack.append(contentsOf: [UInt8(u & 0xFF), UInt8((u >> 8) & 0xFF)])
+            }
+            self.writeAckToCharacteristic(nack, char: self.rxCharacteristic, on: peripheral)
+            self.onLog?(.info, "[FE95/0051] 请求手表重传缺失分片 (\(missing.count)片): \(missing.prefix(8))")
+            self.scheduleRxChunkTimeout(on: peripheral)
+        }
+        rxChunkTimeoutWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+    }
+
+    private func cancelRxChunkTimeout() {
+        rxChunkTimeoutWorkItem?.cancel()
+        rxChunkTimeoutWorkItem = nil
+    }
+
     // MARK: - L1 RX State Machine (`0052` ACKs & `0051` Commands/Chunks)
 
     private func handleTxChannelNotification(_ data: Data) {
@@ -444,7 +514,6 @@ final class WatchBLEManager: NSObject, ObservableObject {
 
         switch bytes[2] {
         case 0x03:
-            // 单帧 ACK: 00 00 03 00
             cancelAckTimeout()
             waitingAck = false
             if bytes[3] != 0 {
@@ -453,20 +522,16 @@ final class WatchBLEManager: NSObject, ObservableObject {
             drainTxQueue()
 
         case 0x01:
-            // 分片流控 ACK: 00 00 01 <subtype>
             let subtype = bytes[3]
             switch subtype {
             case 0x01:
-                // 手表准备好接收分片
                 sendTxChunks(indices: nil)
             case 0x00:
-                // 手表确认全部分片接收完毕
                 cancelAckTimeout()
                 sendingChunked = false
                 currentTxChunkStream = nil
                 drainTxQueue()
             case 0x05:
-                // 手表请求重传缺失分片
                 var missing: [Int] = []
                 var pos = 4
                 while pos + 1 < bytes.count {
@@ -499,7 +564,6 @@ final class WatchBLEManager: NSObject, ObservableObject {
             let frameType = bytes[2]
             switch frameType {
             case 0x02:
-                // 单包命令：00 00 02 <encFlag> <payload...>
                 guard bytes.count >= 4 else { return }
                 writeAckToCharacteristic(Self.singlePacketAck, char: rxCharacteristic, on: peripheral)
 
@@ -522,24 +586,26 @@ final class WatchBLEManager: NSObject, ObservableObject {
                 }
 
             case 0x00:
-                // 多包分片起始请求：00 00 00 <encFlag> <numChunks_le>
                 guard bytes.count >= 6 else { return }
                 rxExpectedEncrypted = (bytes[3] == 0x01)
                 rxExpectedChunks = Int(UInt16(bytes[4]) | (UInt16(bytes[5]) << 8))
                 rxChunks.removeAll(keepingCapacity: true)
+                rxMissingRetryCount = 0
                 writeAckToCharacteristic(Self.chunkStartAck, char: rxCharacteristic, on: peripheral)
+                scheduleRxChunkTimeout(on: peripheral)
                 onLog?(.rx, "[FE95/0051] 开始接收多包数据: 共 \(rxExpectedChunks) 片 (encrypted=\(rxExpectedEncrypted))")
 
             default:
                 break
             }
         } else {
-            // 多包分片数据帧 (1...rxExpectedChunks)
             let idx = Int(chunkId)
             guard rxExpectedChunks > 0, idx <= rxExpectedChunks else { return }
             rxChunks[idx] = data.subdata(in: 2..<data.count)
+            scheduleRxChunkTimeout(on: peripheral)
 
             if rxChunks.count == rxExpectedChunks {
+                cancelRxChunkTimeout()
                 writeAckToCharacteristic(Self.chunkEndAck, char: rxCharacteristic, on: peripheral)
 
                 var fullPayload = Data()
@@ -552,6 +618,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
                 let totalCount = rxExpectedChunks
                 rxExpectedChunks = 0
                 rxChunks.removeAll()
+                rxMissingRetryCount = 0
 
                 if wasEncrypted {
                     guard let keys = sessionKeys,
@@ -648,20 +715,26 @@ final class WatchBLEManager: NSObject, ObservableObject {
             drainTxQueue()
 
         case .authConfirmed(let status):
+            // 严格对齐 XiaomiCharacteristicV1.reset()：认证确认后重置 L1 发送锁并从 encryptedIndex = 1 起算
+            cancelAckTimeout()
+            waitingAck = false
+            sendingChunked = false
+            currentTxChunkStream = nil
             isAuthenticated = true
             encryptedIndex = 1
             connectionPhase = .authenticated
-            onLog?(.rx, "[AUTH] miwear-auth 双向加密认证成功 (status=\(status ?? 1))！自动拉取全量手表状态与表盘…")
+            onLog?(.rx, "[AUTH] miwear-auth 双向加密认证成功 (status=\(status ?? 1))！正在初始化通知/表盘/电量…")
 
-            // 握手成功后自动全量初始化：固件 -> 基础佩戴/充电 -> 电量 -> 解锁不锁屏亮屏通知 -> 开启通知亮屏 -> 表盘列表 -> 实时步数/心率流 -> 时间校准
+            // 1) 先下发轻量级系统查询、解锁通知亮屏（含放行通用通知与高德导航类别）及真表表盘列表请求 (4,0)
             let initSuite: [K65CommandFrame] = [
                 XiaomiWearProtocol.buildDeviceInfoQuery(),
-                XiaomiWearProtocol.buildBasicDeviceStateQuery(),
                 XiaomiWearProtocol.buildBatteryQuery(),
+                XiaomiWearProtocol.buildBasicDeviceStateQuery(),
                 XiaomiWearProtocol.buildUnlockWatchNotificationSettings(),
                 XiaomiWearProtocol.buildScreenOnNotifications(true),
+                XiaomiWearProtocol.buildEnableWatchAppType(0, label: "通用通知"),
+                XiaomiWearProtocol.buildEnableWatchAppType(19, label: "高德骑行导航"),
                 XiaomiWearProtocol.buildWatchfaceListQuery(),
-                XiaomiWearProtocol.buildRealTimeStatsEnable(true),
                 XiaomiWearProtocol.buildCurrentTimeSync()
             ]
             pendingFrames.append(contentsOf: initSuite)
@@ -670,6 +743,13 @@ final class WatchBLEManager: NSObject, ObservableObject {
                 deferredEncryptedFrames.removeAll()
             }
             drainTxQueue()
+
+            // 2) 延迟 0.6s 再启动每秒推送的 (8,45) 实时步数/心率流，避免打断 (4,0) 多包表盘列表回传！
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, self.isAuthenticated else { return }
+                self.sendCommand(XiaomiWearProtocol.buildRealTimeStatsEnable(true))
+            }
+
             onAuthenticated?()
             onParsedEvent?(event)
 
@@ -692,7 +772,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
             hardwareInfo.isCharging = isCharging
             hardwareInfo.isWorn = isWorn
             onLog?(.rx, "[状态 2,78] 充电=\(isCharging) 佩戴=\(isWorn) 电量=\(batteryLevel.map(String.init) ?? "-")")
-            if batteryLevel == nil {
+            if (batteryLevel ?? 0) <= 0 {
                 sendCommand(XiaomiWearProtocol.buildBatteryQuery())
             }
             onParsedEvent?(event)
@@ -718,8 +798,11 @@ final class WatchBLEManager: NSObject, ObservableObject {
             onLog?(.rx, "[实时流] 步数=\(steps ?? -1) 热量=\(calories ?? -1)kcal 心率=\(heartRate ?? -1)bpm 站立=\(standingHours ?? -1)h")
             onParsedEvent?(event)
 
+        case .callControlFromWatch(let subtype):
+            onLog?(.rx, "[手表挂断/静音 7,\(subtype)] 用户已在手表屏幕停止寻表提醒")
+            onParsedEvent?(event)
+
         case .ignoredNotificationIconQuery:
-            // 手表查询通知图标时静默忽略，自动使用表内默认/高德图标，绝不阻塞
             break
 
         case .findPhoneRequest(let start):
@@ -750,6 +833,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
 
     private func clearLiveChannels() {
         cancelAckTimeout()
+        cancelRxChunkTimeout()
         channelCharacteristics.removeAll()
         safeReadCharacteristics.removeAll()
         availableWriteChannels.removeAll()
@@ -772,6 +856,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
         currentTxChunkStream = nil
         rxExpectedChunks = 0
         rxChunks.removeAll()
+        rxMissingRetryCount = 0
         actExpectedChunks = 0
         actReceivedCount = 0
     }
@@ -827,7 +912,8 @@ extension WatchBLEManager: CBCentralManagerDelegate {
             self.bluetoothState = central.state
             self.onLog?(.info, "CoreBluetooth 状态: \(self.stateDescription(central.state))")
             if central.state == .poweredOn {
-                _ = self.retrieveSystemConnectedWatches()
+                // 启动时若已有 32 位 Auth Key 且手表连在系统蓝牙，自动零断连连接并完成加密握手！
+                _ = self.retrieveSystemConnectedWatches(autoConnectIfKeyPresent: true)
             }
         }
     }
@@ -973,7 +1059,6 @@ extension WatchBLEManager: CBPeripheralDelegate {
             }
             onLog?(.rx, "  \(detail)")
 
-            // 1. 0x180A Device Information（跳过 2A28 栈残留）
             if service.uuid == K65UUID.deviceInfoService {
                 let safe180A: Set<CBUUID> = [
                     K65UUID.devInfoManufacturer,
@@ -988,7 +1073,6 @@ extension WatchBLEManager: CBPeripheralDelegate {
                 continue
             }
 
-            // 2. 0xFDAB Xiaomi Wear 服务
             if service.uuid == K65UUID.xiaomiWearService {
                 if char.uuid == K65UUID.wearSDP && char.properties.contains(.read) {
                     safeReadCharacteristics.append(char)
@@ -1001,7 +1085,6 @@ extension WatchBLEManager: CBPeripheralDelegate {
                 continue
             }
 
-            // 3. 0xFE95 Xiaomi BleProtocolV1 核心加密服务 (0050 / 0051 / 0052 / 0053 / 0055)
             if service.uuid == K65UUID.xiaomiService {
                 switch char.uuid {
                 case K65UUID.miVersion:
@@ -1009,19 +1092,19 @@ extension WatchBLEManager: CBPeripheralDelegate {
                         safeReadCharacteristics.append(char)
                         peripheral.readValue(for: char)
                     }
-                case K65UUID.miWearAuthSIG: // 0x0051 (RX + Phone ACK)
+                case K65UUID.miWearAuthSIG: // 0x0051
                     rxCharacteristic = char
                     registerChannel(.fe95Auth0051, char: char, on: peripheral)
-                case K65UUID.miWearDataSIG: // 0x0052 (TX + Watch ACK)
+                case K65UUID.miWearDataSIG: // 0x0052
                     txCharacteristic = char
                     registerChannel(.fe95Data0052, char: char, on: peripheral)
-                case K65UUID.miWearActivitySIG: // 0x0053 (Activity Data Notify)
+                case K65UUID.miWearActivitySIG: // 0x0053
                     activityCharacteristic = char
                     if char.properties.contains(.notify) {
                         peripheral.setNotifyValue(true, for: char)
                         onLog?(.info, "已订阅运动健康分片通道: FE95/0053")
                     }
-                case K65UUID.miWearUploadSIG: // 0x0055 (Data Upload)
+                case K65UUID.miWearUploadSIG: // 0x0055
                     uploadCharacteristic = char
                     if char.properties.contains(.notify) {
                         peripheral.setNotifyValue(true, for: char)
@@ -1044,7 +1127,6 @@ extension WatchBLEManager: CBPeripheralDelegate {
             txNotifyEnabled = characteristic.isNotifying
         }
 
-        // 当 0051 与 0052 Notify 均已就绪且 Keychain 存有 32 位 Auth Key 时，延迟 0.3s 等待 CCCD 落盘后自动发起双向握手！
         if rxNotifyEnabled && txNotifyEnabled {
             DispatchQueue.main.async {
                 self.scheduleAutoHandshakeIfReady(delay: 0.3)
@@ -1081,7 +1163,6 @@ extension WatchBLEManager: CBPeripheralDelegate {
         let svcShort = characteristic.service.map { shortUUID($0.uuid) } ?? "----"
         let charShort = shortUUID(characteristic.uuid)
 
-        // 1. 0x180A Device Information
         if characteristic.service?.uuid == K65UUID.deviceInfoService {
             DispatchQueue.main.async {
                 switch characteristic.uuid {
@@ -1111,7 +1192,6 @@ extension WatchBLEManager: CBPeripheralDelegate {
             return
         }
 
-        // 2. FDAB/0001 & FE95/0050 版本特征
         if characteristic.uuid == K65UUID.wearSDP {
             DispatchQueue.main.async {
                 self.hardwareInfo.wearSDPHex = value.hexString
@@ -1128,15 +1208,14 @@ extension WatchBLEManager: CBPeripheralDelegate {
             return
         }
 
-        // 3. XiaomiBleProtocolV1 核心三通道状态机 (0052 TX ACK / 0051 RX 数据 / 0053 Activity 分片)
         if characteristic.service?.uuid == K65UUID.xiaomiService {
             DispatchQueue.main.async {
                 switch characteristic.uuid {
-                case K65UUID.miWearDataSIG: // 0x0052
+                case K65UUID.miWearDataSIG:
                     self.handleTxChannelNotification(value)
-                case K65UUID.miWearAuthSIG: // 0x0051
+                case K65UUID.miWearAuthSIG:
                     self.handleRxChannelNotification(value, on: peripheral)
-                case K65UUID.miWearActivitySIG: // 0x0053
+                case K65UUID.miWearActivitySIG:
                     self.handleActivityChannelNotification(value, on: peripheral)
                 default:
                     self.onLog?(.rx, "[\(svcShort)/\(charShort)] RAW(\(value.count)B): \(value.hexString)")

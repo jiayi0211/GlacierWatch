@@ -378,7 +378,11 @@ struct OverviewTabView: View {
 
             railDivider
 
-            railControlItem(icon: "magnifyingglass", title: "找手表", isActive: false) {
+            railControlItem(
+                icon: app.isFindingWatch ? "bell.and.waves.left.and.right.fill" : "magnifyingglass",
+                title: app.isFindingWatch ? "停止寻表" : "找手表",
+                isActive: app.isFindingWatch
+            ) {
                 app.triggerFindWatch()
             }
 
