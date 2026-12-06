@@ -143,8 +143,17 @@ struct TransitReminderSheet: View {
         }
 
         Section(
+            header: Text("骑行纯手表静默模式"),
+            footer: Text("开启后：蓝牙加密直推手表屏幕卡片，无需锁屏、不在手机弹横幅；骑车挂手机在车把或揣兜里时，仅 Redmi Watch 2 震动亮屏显示箭头与路名。")
+        ) {
+            Toggle("仅推手表震动亮屏（手机零弹窗·骑行推荐）", isOn: $app.navigation.watchOnlySilentOnPhone)
+                .tint(GlacierTheme.mint)
+                .font(.subheadline.weight(.semibold))
+        }
+
+        Section(
             header: Text("搜目的地（Apple 地图 · 国内高德路线）"),
-            footer: Text("说明：iOS 沙盒禁止第三方 App 拦截高德/百度地图的后台导航，因此我们在 App 内置免费 Apple 地图（国内走高德底层数据）+ 锁屏后台 GPS；锁屏放兜里后，每个路口提前 85–150m 与临近 24–45m 都会自动通过 ANCS 在 Redmi Watch 2 上大字震动提示「⬅️左转 / ➡️右转 / ⬆️直行」。")
+            footer: Text("说明：内置免费 Apple 地图（国内走高德底层数据）+ 后台高精度 GPS；每个路口提前 85–150m 与临近 24–45m 自动经 XiaomiBleProtocolV1 加密通道 (7,0) 在 Redmi Watch 2 上亮屏强震提示「⬅️左转 / ➡️右转 / ⬆️直行」。")
         ) {
             Picker("出行方式", selection: $navMode) {
                 ForEach(NavTransportMode.allCases) { m in
@@ -206,7 +215,7 @@ struct TransitReminderSheet: View {
                             app.startTurnNavigation(to: place, mode: navMode)
                             dismiss()
                         } label: {
-                            Label("开始锁屏导航（推表转向）", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                            Label("开始骑行导航（仅震手表亮屏）", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
                                 .font(.caption.weight(.bold))
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 12)
@@ -278,12 +287,12 @@ struct TransitReminderSheet: View {
 
         Section(
             header: Text("在家实测手表转向显示"),
-            footer: Text("点一下立即推送一条模拟转向（依次循环：⬆️直行 → ➡️80米右转 → ➡️立即右转 → ⬅️50米左转 → ↩️掉头 → 🏁到达），锁屏测试手表震动和屏幕显示效果。")
+            footer: Text("点一下立即通过蓝牙加密直推一条模拟转向卡片（依次循环：⬆️直行 → ➡️80米右转 → ➡️立即右转 → ⬅️50米左转 → ↩️掉头 → 🏁到达），无需锁屏、不在手机弹横幅，直接测试手表震动亮屏显示效果。")
         ) {
             Button {
                 app.sendDemoTurnPromptToWatch()
             } label: {
-                Label("发送一条模拟转向到手表（⬅️ / ➡️ / ⬆️）", systemImage: "applewatch.radiowaves.left.and.right")
+                Label("发送一条模拟转向到手表（免手机弹窗 · 直亮表屏）", systemImage: "applewatch.radiowaves.left.and.right")
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(GlacierTheme.mint)
             }

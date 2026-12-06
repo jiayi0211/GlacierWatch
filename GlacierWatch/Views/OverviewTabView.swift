@@ -66,7 +66,7 @@ struct OverviewTabView: View {
                     .padding(.top, 2)
                 }
                 .refreshable {
-                    await app.performFullSyncAsync()
+                    await app.syncAllFromWatchAsync()
                 }
             }
             .navigationTitle(greetingText)
@@ -100,36 +100,53 @@ struct OverviewTabView: View {
         }
     }
 
-    // MARK: - Quiet Subheader
+    // MARK: - Quiet Subheader + 1-Tap Watch Sync Pill
+
+    private var statusDotColor: Color {
+        if app.ble.connectionPhase.isEncryptedReady { return GlacierTheme.mint }
+        if app.ble.connectionPhase.isLiveConnected { return GlacierTheme.opticalCyan }
+        switch app.healthDataSource {
+        case .watchBLELive: return GlacierTheme.mint
+        case .appleHealthHistory: return GlacierTheme.opticalBlue
+        case .demoPreview: return .secondary
+        }
+    }
+
+    private var activeWatchfaceBadgeLabel: String {
+        if let realActive = app.ble.installedWatchfaces.first(where: \.isActive) {
+            return realActive.displayTitle
+        }
+        return app.selectedWatchFace.displayName
+    }
 
     private var statusSubheader: some View {
-        let dotColor: Color = {
-            switch app.healthDataSource {
-            case .watchBLELive: return GlacierTheme.mint
-            case .appleHealthHistory: return GlacierTheme.opticalBlue
-            case .demoPreview: return .secondary
-            }
-        }()
-
-        return HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Text(Self.dateFormatter.string(from: Date()))
                 .font(.footnote.weight(.medium))
                 .foregroundColor(.secondary)
+                .lineLimit(1)
 
-            Spacer()
+            Spacer(minLength: 4)
 
             Button { app.showPairingSheet = true } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Circle()
-                        .fill(app.ble.connectionPhase.isLiveConnected ? GlacierTheme.mint : dotColor)
+                        .fill(statusDotColor)
                         .frame(width: 6, height: 6)
                     Text(app.ble.connectedDeviceName)
                         .font(.caption.weight(.medium))
                         .foregroundColor(.primary)
                         .lineLimit(1)
-                    Text("\(app.dailySnapshot.batteryPercent)%")
-                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.secondary)
+                    HStack(spacing: 2) {
+                        if app.ble.hardwareInfo.isCharging {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(GlacierTheme.mint)
+                        }
+                        Text("\(app.dailySnapshot.batteryPercent)%")
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(app.ble.hardwareInfo.isCharging ? GlacierTheme.mint : .secondary)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
@@ -140,6 +157,28 @@ struct OverviewTabView: View {
                 )
             }
             .buttonStyle(ApplePressButtonStyle())
+
+            Button {
+                app.syncAllFromWatchNow()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .rotationEffect(.degrees(app.isSyncingBLE ? 360 : 0))
+                        .animation(app.isSyncingBLE ? .linear(duration: 0.9).repeatForever(autoreverses: false) : .default, value: app.isSyncingBLE)
+                    Text(app.isSyncingBLE ? "同步中" : "同步手表")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule()
+                        .fill(GlacierTheme.opticalBlue)
+                )
+            }
+            .buttonStyle(ApplePressButtonStyle())
+            .disabled(app.isSyncingBLE)
         }
     }
 
@@ -217,7 +256,8 @@ struct OverviewTabView: View {
                 Spacer()
                 Button { app.cycleWatchFace() } label: {
                     HStack(spacing: 4) {
-                        Text(app.selectedWatchFace.displayName)
+                        Text(activeWatchfaceBadgeLabel)
+                            .lineLimit(1)
                         Image(systemName: "arrow.triangle.2.circlepath")
                             .font(.system(size: 9.5, weight: .semibold))
                     }
@@ -263,30 +303,46 @@ struct OverviewTabView: View {
                     telemetryLine(label: "7/28 负荷比", value: String(format: "%.2f", load.acwrRatio), unit: load.statusLabel)
                 }
 
-                // Single Tactile Specular Capsule Button
-                Button {
-                    if app.healthDataSource == .demoPreview {
-                        app.triggerAppleHealthRead()
-                    } else {
+                // Primary Zero-Confirmation 1-Tap Watch Sync Button
+                HStack(spacing: 8) {
+                    Button {
+                        app.syncAllFromWatchNow()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 11, weight: .bold))
+                                .rotationEffect(.degrees(app.isSyncingBLE ? 360 : 0))
+                                .animation(app.isSyncingBLE ? .linear(duration: 0.9).repeatForever(autoreverses: false) : .default, value: app.isSyncingBLE)
+                            Text(app.isSyncingBLE ? "正在同步手表…" : "一键同步手表")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundColor(scheme == .dark ? .black : .white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8.5)
+                        .background(
+                            Capsule()
+                                .fill(scheme == .dark ? Color.white : Color(red: 0.075, green: 0.086, blue: 0.110))
+                        )
+                    }
+                    .buttonStyle(ApplePressButtonStyle())
+                    .disabled(app.isSyncingBLE)
+
+                    Button {
                         app.syncFullHealthToHealthKit()
+                    } label: {
+                        Image(systemName: app.healthKit.lastCommittedAt == nil ? "heart.text.square" : "checkmark.circle.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(GlacierTheme.opticalBlue)
+                            .frame(width: 34, height: 32)
+                            .background(
+                                Capsule()
+                                    .fill(GlacierTheme.opticalBlue.opacity(0.12))
+                            )
                     }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: app.healthDataSource == .demoPreview ? "heart.text.square" : (app.healthKit.lastCommittedAt == nil ? "arrow.triangle.2.circlepath" : "checkmark"))
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(app.isReadingHealthKit ? "读取中…" : (app.isSyncingHealthKit ? "同步中…" : (app.healthDataSource == .demoPreview ? "读取 Apple 健康" : "同步至健康")))
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundColor(scheme == .dark ? .black : .white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8.5)
-                    .background(
-                        Capsule()
-                            .fill(scheme == .dark ? Color.white : Color(red: 0.075, green: 0.086, blue: 0.110))
-                    )
+                    .buttonStyle(ApplePressButtonStyle())
+                    .disabled(app.isSyncingHealthKit)
+                    .accessibilityLabel("写入 Apple 健康")
                 }
-                .buttonStyle(ApplePressButtonStyle())
-                .disabled(app.isSyncingHealthKit || app.isReadingHealthKit)
                 .padding(.top, 2)
             }
         }

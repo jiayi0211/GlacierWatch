@@ -31,7 +31,7 @@ final class AppState: ObservableObject {
     @Published var isSyncingHealthKit: Bool = false
     @Published var isReadingHealthKit: Bool = false
     @Published var healthDataSource: HealthDataSource = .demoPreview
-    @Published var lastSyncText: String = "等待读取 Apple 健康或连接手表"
+    @Published var lastSyncText: String = "点击「一键同步手表」拉取真机实时数据"
     @Published var logs: [BLELogEntry] = []
 
     var hasLiveWatchHealthData: Bool {
@@ -42,7 +42,6 @@ final class AppState: ObservableObject {
     @Published var showBreathingSheet: Bool = false
     @Published var showLabSheet: Bool = false
     @Published var showTransitSheet: Bool = false
-    @Published var showDemoHealthWriteAlert: Bool = false
     @Published var toastMessage: String?
     @Published var toastIcon: String = "checkmark.circle.fill"
     @Published var forceDarkMode: Bool? = nil { didSet { persistAppearance() } }
@@ -61,6 +60,12 @@ final class AppState: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
     private var toastDismissTask: Task<Void, Never>?
+
+    private static let shortTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
 
     private enum DefaultsKey {
         static let watchFace = "glacierwatch.watchface"
@@ -84,17 +89,44 @@ final class AppState: ObservableObject {
 
         transit.bindNotificationService(notifications)
         navigation.bindNotificationService(notifications)
+
+        // 骑行转向导航：通过加密 BLE 先清除上一条 (7,1) 再直推新转向卡片 (7,0)，点亮震动手表且手机零弹窗！
+        navigation.onPushTurnToWatchBLE = { [weak self] direction, headline, detail in
+            guard let self else { return false }
+            let clearCmd = XiaomiWearProtocol.buildDismissWatchNavigationCard(id: 9527)
+            let pushCmd = XiaomiWearProtocol.buildDirectWatchNavigationCard(
+                id: 9527,
+                title: "\(direction.arrowEmoji) \(headline)",
+                body: detail
+            )
+            self.ble.enqueueCommands([clearCmd, pushCmd])
+            return self.ble.connectionPhase.isLiveConnected
+        }
+
+        navigation.onClearTurnOnWatchBLE = { [weak self] in
+            self?.ble.sendCommand(XiaomiWearProtocol.buildDismissWatchNavigationCard(id: 9527))
+        }
+
         navigation.onNavEvent = { [weak self] msg in
             Task { @MainActor in
                 self?.appendLog(.info, msg)
             }
         }
+
         transit.onArrivalTriggered = { [weak self] destination, dist in
             Task { @MainActor in
                 guard let self else { return }
                 self.haptic(.heavy)
                 let msg = dist != nil ? "已接近「\(destination)」(\(dist!)m)，准备下车刷表内交通卡！" : "「\(destination)」到站提醒触发，请准备下车！"
                 self.appendLog(.info, "坐车到站提醒：\(msg)")
+                // 同时通过加密 BLE 推一条强震到站卡片
+                let card = XiaomiWearProtocol.buildDirectWatchNavigationCard(
+                    id: 9528,
+                    title: "🚇 即将到站 · \(destination)",
+                    body: msg,
+                    appName: "到站提醒"
+                )
+                self.ble.sendCommand(card)
                 self.showToast(msg, icon: "tram.fill")
             }
         }
@@ -110,9 +142,92 @@ final class AppState: ObservableObject {
             Task { @MainActor in self?.appendLog(dir, msg) }
         }
 
-        appendLog(.info, "GlacierWatch 启动 · midr.watch.k65 (v1.2.253)")
-        appendLog(.info, "已加载 12 条固件实证 ANCS iOS Bundle ID 过滤规则与本地短信过滤规则")
-        appendLog(.info, "HealthKit 11 项体能指标就绪（睡眠四分期/呼吸/心率/静息/血氧/HRV/VO2max/正念）")
+        ble.onParsedEvent = { [weak self] event in
+            Task { @MainActor in
+                self?.handleIncomingWatchEvent(event)
+            }
+        }
+
+        appendLog(.info, "GlacierWatch v2.1 启动 · XiaomiBleProtocolV1 + AES-128-CCM 加密栈已就绪")
+        appendLog(.info, "骑行纯手表静默转向导航已默认开启（手机零弹窗 · 直推手表屏幕震动）")
+    }
+
+    // MARK: - Live Watch Event Synchronization
+
+    private func handleIncomingWatchEvent(_ event: XiaomiParsedEvent) {
+        let nowStr = Self.shortTimeFormatter.string(from: Date())
+        switch event {
+        case .authConfirmed:
+            healthDataSource = .watchBLELive
+            lastSyncText = "加密直连就绪 \(nowStr) · 正在同步手表数据…"
+            showToast("Redmi Watch 2 加密握手成功，正在全量同步", icon: "checkmark.shield.fill")
+
+        case .battery(let level, let isCharging):
+            var snap = dailySnapshot
+            snap.batteryPercent = level
+            snap.hasRealBatteryTelemetry = true
+            snap.estimatedDaysRemaining = max(1, Int((Double(level) / 100.0 * 11.0).rounded()))
+            dailySnapshot = snap
+            healthDataSource = .watchBLELive
+            let chargeTag = (isCharging ?? ble.hardwareInfo.isCharging) ? " · 充电中" : ""
+            lastSyncText = "手表实时 \(nowStr) · 电量 \(level)%\(chargeTag)"
+
+        case .basicDeviceState(let isCharging, let batteryLevel, _, _):
+            if let lvl = batteryLevel {
+                var snap = dailySnapshot
+                snap.batteryPercent = max(0, min(100, lvl))
+                snap.hasRealBatteryTelemetry = true
+                snap.estimatedDaysRemaining = max(1, Int((Double(snap.batteryPercent) / 100.0 * 11.0).rounded()))
+                dailySnapshot = snap
+            }
+            healthDataSource = .watchBLELive
+            let chargeTag = isCharging ? " · 充电中" : ""
+            lastSyncText = "手表实时 \(nowStr) · 电量 \(dailySnapshot.batteryPercent)%\(chargeTag)"
+
+        case .deviceInfo(_, let firmware, let model):
+            healthDataSource = .watchBLELive
+            if !firmware.isEmpty {
+                lastSyncText = "手表实时 \(nowStr) · \(model.isEmpty ? "K65" : model) v\(firmware)"
+            }
+
+        case .realTimeStats(let steps, let calories, let heartRate, let standingHours, let distanceMeters):
+            var snap = dailySnapshot
+            if let steps, steps >= 0 {
+                snap.todaySteps = steps
+                if distanceMeters == nil {
+                    snap.distanceKm = (Double(steps) * 0.00072 * 10.0).rounded() / 10.0
+                }
+            }
+            if let calories, calories >= 0 {
+                snap.activeCalories = calories
+            }
+            if let heartRate, heartRate > 25 && heartRate < 240 {
+                snap.currentHeartRate = heartRate
+                if snap.heartRateHistory.last != heartRate {
+                    snap.heartRateHistory.append(heartRate)
+                    if snap.heartRateHistory.count > 16 {
+                        snap.heartRateHistory.removeFirst(snap.heartRateHistory.count - 16)
+                    }
+                }
+            }
+            if let standingHours, standingHours >= 0 {
+                snap.standHours = standingHours
+            }
+            if let distM = distanceMeters, distM > 0 {
+                snap.distanceKm = (Double(distM) / 1000.0 * 10.0).rounded() / 10.0
+            }
+            dailySnapshot = snap
+            healthDataSource = .watchBLELive
+            lastSyncText = "手表实时 \(nowStr) · \(snap.todaySteps) 步 · 心率 \(snap.currentHeartRate)"
+
+        case .watchfaceList(let items):
+            if let active = items.first(where: \.isActive) {
+                lastSyncText = "手表实时 \(nowStr) · 当前表盘「\(active.displayTitle)」"
+            }
+
+        default:
+            break
+        }
     }
 
     var activeSleepNight: SleepNightSummary {
@@ -141,7 +256,7 @@ final class AppState: ObservableObject {
 
     func appendLog(_ direction: BLELogEntry.Direction, _ message: String) {
         logs.insert(BLELogEntry(timestamp: Date(), direction: direction, message: message), at: 0)
-        if logs.count > 120 { logs.removeLast(logs.count - 120) }
+        if logs.count > 140 { logs.removeLast(logs.count - 140) }
     }
 
     func showToast(_ message: String, icon: String = "checkmark.circle.fill") {
@@ -170,22 +285,46 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - Watch Actions
+    // MARK: - Zero-Confirmation 1-Tap Watch Sync (`syncAllFromWatchNow`)
 
-    func performFullSync() {
-        Task { await performFullSyncAsync() }
+    func syncAllFromWatchNow() {
+        Task { await syncAllFromWatchAsync() }
     }
 
-    /// 供原生 SwiftUI `.refreshable` 下拉刷新与工具栏同步按钮调用
+    func performFullSync() {
+        syncAllFromWatchNow()
+    }
+
     func performFullSyncAsync() async {
+        await syncAllFromWatchAsync()
+    }
+
+    /// 零二次确认一键全量同步手表数据：电量、充电/佩戴状态、固件、实时步数/热量/心率、真表表盘列表与时间校准
+    func syncAllFromWatchAsync() async {
         guard !isSyncingBLE else { return }
         haptic(.medium)
         isSyncingBLE = true
         defer { isSyncingBLE = false }
 
+        // 若当前尚未连接蓝牙，先尝试从 iOS 共享 GATT 池零断连自动取回并直连 Redmi Watch 2
+        if !ble.connectionPhase.isLiveConnected {
+            _ = ble.retrieveSystemConnectedWatches()
+            if let target = ble.discoveredDevices.first(where: { $0.isSystemConnected || $0.isK65Matched }) {
+                ble.connect(deviceID: target.id)
+            }
+        }
+
         if ble.connectionPhase.isLiveConnected {
-            ble.sendCommand(XiaomiWearProtocol.buildDeviceStatusQuery())
-            ble.sendCommand(XiaomiWearProtocol.buildFitnessSyncRequest())
+            let syncSuite: [K65CommandFrame] = [
+                XiaomiWearProtocol.buildBatteryQuery(),
+                XiaomiWearProtocol.buildBasicDeviceStateQuery(),
+                XiaomiWearProtocol.buildDeviceInfoQuery(),
+                XiaomiWearProtocol.buildRealTimeStatsEnable(true),
+                XiaomiWearProtocol.buildActivityFetchToday(forceFull: true),
+                XiaomiWearProtocol.buildWatchfaceListQuery(),
+                XiaomiWearProtocol.buildCurrentTimeSync()
+            ]
+            ble.enqueueCommands(syncSuite)
         }
 
         #if !FREE_SIGN_NO_HEALTHKIT
@@ -194,44 +333,88 @@ final class AppState: ObservableObject {
         }
         #endif
 
-        try? await Task.sleep(nanoseconds: 450_000_000)
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm"
-        let sourceLabel = ble.connectionPhase.isLiveConnected
-            ? "蓝牙直连"
-            : (healthDataSource == .appleHealthHistory ? "Apple 健康实测" : "预览模式")
-        lastSyncText = "更新于 \(fmt.string(from: Date())) · \(sourceLabel)"
-        showToast(
-            ble.connectionPhase.isLiveConnected
-                ? "已向手表下发同步并刷新本地健康指标"
-                : (healthDataSource == .appleHealthHistory ? "已从 Apple 健康刷新真实身体电量与负荷" : "同步完成（点「读健康」可加载你的真实数据）"),
-            icon: "arrow.triangle.2.circlepath.circle.fill"
-        )
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        let nowStr = Self.shortTimeFormatter.string(from: Date())
+
+        if ble.connectionPhase.isEncryptedReady || healthDataSource == .watchBLELive {
+            lastSyncText = "已同步手表 \(nowStr) · 电量 \(dailySnapshot.batteryPercent)% · \(dailySnapshot.todaySteps) 步"
+            showToast(
+                "已同步手表：电量 \(dailySnapshot.batteryPercent)% · \(dailySnapshot.todaySteps) 步 · 心率 \(dailySnapshot.currentHeartRate)",
+                icon: "arrow.triangle.2.circlepath.circle.fill"
+            )
+        } else if ble.connectionPhase == .connecting || ble.connectionPhase == .authenticating {
+            lastSyncText = "正在握手同步 \(nowStr) · Redmi Watch 2"
+            showToast("正在与手表建立加密会话并自动同步全量数据…", icon: "dot.radiowaves.left.and.right")
+        } else if KeychainStore.loadAuthKey() == nil {
+            showToast("请先点右上角「蓝牙配对」填入 32 位 Auth Key", icon: "key.fill")
+        } else if healthDataSource == .appleHealthHistory {
+            lastSyncText = "已刷新健康 \(nowStr) · 等待连接手表"
+            showToast("已刷新本地健康记录（手表未在蓝牙连接范围）", icon: "arrow.triangle.2.circlepath")
+        } else {
+            showToast("未检测到已连手表，请点右上角「蓝牙配对」连接 Redmi Watch 2", icon: "applewatch.radiowaves.left.and.right")
+        }
+    }
+
+    // MARK: - Real Watchface Switching & Watch Controls
+
+    func refreshInstalledWatchfaces() {
+        haptic(.light)
+        ble.sendCommand(XiaomiWearProtocol.buildWatchfaceListQuery())
+        showToast("正在从手表读取已安装表盘列表…", icon: "applewatch.watchface")
+    }
+
+    func selectInstalledWatchface(_ item: InstalledWatchfaceItem) {
+        haptic(.medium)
+        for idx in ble.installedWatchfaces.indices {
+            ble.installedWatchfaces[idx].isActive = (ble.installedWatchfaces[idx].id == item.id)
+        }
+        ble.sendCommand(XiaomiWearProtocol.buildSetWatchFaceByID(item.id, displayName: item.displayTitle))
+        showToast("已切换真表表盘：\(item.displayTitle)", icon: "applewatch")
     }
 
     func selectWatchFace(_ style: WatchFaceStyle) {
         haptic(.light)
         selectedWatchFace = style
-        ble.sendCommand(XiaomiWearProtocol.buildSetWatchFace(style))
-        showToast("已切换表盘：\(style.displayName)", icon: "applewatch")
+        if ble.installedWatchfaces.isEmpty {
+            ble.sendCommand(XiaomiWearProtocol.buildSetWatchFace(style))
+        }
+        showToast("已切换预览外观：\(style.displayName)", icon: "applewatch")
     }
 
     func cycleWatchFace() {
         let all = WatchFaceStyle.allCases
-        guard let idx = all.firstIndex(of: selectedWatchFace) else { return }
-        selectWatchFace(all[(idx + 1) % all.count])
+        if let idx = all.firstIndex(of: selectedWatchFace) {
+            selectedWatchFace = all[(idx + 1) % all.count]
+        }
+        if !ble.installedWatchfaces.isEmpty {
+            haptic(.medium)
+            let activeIdx = ble.installedWatchfaces.firstIndex(where: \.isActive) ?? 0
+            let nextIdx = (activeIdx + 1) % ble.installedWatchfaces.count
+            let target = ble.installedWatchfaces[nextIdx]
+            selectInstalledWatchface(target)
+        } else {
+            haptic(.light)
+            ble.sendCommand(XiaomiWearProtocol.buildSetWatchFace(selectedWatchFace))
+            showToast("已切换表盘：\(selectedWatchFace.displayName)", icon: "applewatch")
+        }
     }
 
     func triggerFindWatch() {
         haptic(.medium)
         ble.sendCommand(XiaomiWearProtocol.buildFindWatch(ring: true))
-        showToast("已发送找手表响铃震动指令", icon: "bell.and.waves.left.and.right.fill")
+        showToast("已发送找手表强震响铃指令", icon: "bell.and.waves.left.and.right.fill")
+    }
+
+    func stopFindWatch() {
+        haptic(.light)
+        ble.sendCommand(XiaomiWearProtocol.buildFindWatch(ring: false))
+        showToast("已停止找手表震动", icon: "bell.slash.fill")
     }
 
     func triggerRemoteCamera() {
         haptic(.light)
-        ble.sendCommand(XiaomiWearProtocol.buildRemoteCameraTrigger())
-        showToast("表端遥控拍照快门已就绪", icon: "camera.fill")
+        ble.sendCommand(XiaomiWearProtocol.buildRemoteCameraTrigger(enabled: true))
+        showToast("表端遥控拍照快门已开启", icon: "camera.fill")
     }
 
     func toggleDND() {
@@ -257,14 +440,19 @@ final class AppState: ObservableObject {
 
     func syncHealthMonitors() {
         haptic(.light)
-        ble.sendCommand(XiaomiWearProtocol.buildHealthMonitorSync(settings: settings))
-        showToast("传感器监测与预警配置已下发", icon: "waveform.path.ecg")
+        ble.enqueueCommands([
+            XiaomiWearProtocol.buildHealthMonitorSync(settings: settings),
+            XiaomiWearProtocol.buildSpo2MonitorSync(enabled: settings.nightSpO2Enabled),
+            XiaomiWearProtocol.buildStressMonitorSync(enabled: settings.allDayStressAndHRVEnabled, highAlert: settings.highStressAlertEnabled),
+            XiaomiWearProtocol.buildStandingMonitorSync(enabled: settings.sedentaryReminderEnabled)
+        ])
+        showToast("心率/血氧/压力/久坐监测配置已加密下发", icon: "waveform.path.ecg")
     }
 
     func syncUserBodyProfile() {
         haptic(.light)
         ble.sendCommand(XiaomiWearProtocol.buildUserProfileSync(settings.bodyProfile))
-        showToast("体能档案已下发手表（用于校准 VO2max）", icon: "figure.run")
+        showToast("体能档案已下发手表（校准 VO2max 与热量）", icon: "figure.run")
     }
 
     func syncCalendarToWatch() {
@@ -280,12 +468,12 @@ final class AppState: ObservableObject {
             if events.isEmpty {
                 showToast("未来 3 天暂无日历日程", icon: "calendar")
             } else {
-                showToast("已读取并推送 \(events.count) 条近期日历日程", icon: "calendar.badge.checkmark")
+                showToast("已读取并加密推送 \(events.count) 条近期日历日程", icon: "calendar.badge.checkmark")
             }
         }
     }
 
-    // MARK: - Smart Local Reminders & Transit Arrival Guard
+    // MARK: - Smart Local Reminders & Silent Watch-Only Cycling Navigation
 
     func applySmartReminders() {
         haptic(.light)
@@ -305,16 +493,28 @@ final class AppState: ObservableObject {
                 bodyBattery: bodyBattery.currentLevel,
                 recoveryText: recoveryStrain.zone.rawValue
             )
-            showToast("智能本地提醒已更新（手表同步震动）", icon: "bell.badge.fill")
+            showToast("智能本地提醒已更新", icon: "bell.badge.fill")
         }
     }
 
     func triggerTestANCSWatchNotification() {
         haptic(.medium)
+        if ble.connectionPhase.isLiveConnected {
+            let clearCmd = XiaomiWearProtocol.buildDismissWatchNavigationCard(id: 9529)
+            let pushCmd = XiaomiWearProtocol.buildDirectWatchNavigationCard(
+                id: 9529,
+                title: "GlacierWatch 加密直推测试",
+                body: "手表震动与自动亮屏已就绪（手机零弹窗打扰）",
+                appName: "GlacierWatch"
+            )
+            ble.enqueueCommands([clearCmd, pushCmd])
+            showToast("已加密直推测试卡片至手表，留意手腕震动", icon: "applewatch.radiowaves.left.and.right")
+            return
+        }
         Task {
             let ok = await notifications.requestAuthorization()
             guard ok else {
-                showToast("请先允许通知权限，手表才能经 ANCS 震动", icon: "exclamationmark.triangle.fill")
+                showToast("请先连接手表或允许通知权限", icon: "exclamationmark.triangle.fill")
                 return
             }
             notifications.sendTestANCSWatchNotification()
@@ -352,28 +552,41 @@ final class AppState: ObservableObject {
     func startTurnNavigation(to place: TransitSearchPlace, mode: NavTransportMode) {
         haptic(.medium)
         Task {
-            _ = await notifications.requestAuthorization()
+            if !navigation.watchOnlySilentOnPhone {
+                _ = await notifications.requestAuthorization()
+            }
             navigation.startNavigation(to: place, mode: mode)
-            showToast("锁屏导航已开始：前往「\(place.name)」，锁屏也会推表提示转向", icon: "arrow.triangle.turn.up.right.diamond.fill")
+            let msg = navigation.watchOnlySilentOnPhone
+                ? "骑行导航已开启：前往「\(place.name)」，仅震动手表亮屏（手机零弹窗）"
+                : "转向导航已开启：前往「\(place.name)」"
+            showToast(msg, icon: "arrow.triangle.turn.up.right.diamond.fill")
         }
     }
 
     func stopTurnNavigation() {
         haptic(.light)
         navigation.stopNavigation()
-        showToast("已结束锁屏转向导航并关闭后台定位", icon: "flag.checkered")
+        showToast("已结束转向导航并关闭后台定位", icon: "flag.checkered")
     }
 
     func sendDemoTurnPromptToWatch() {
         haptic(.medium)
         Task {
-            let ok = await notifications.requestAuthorization()
-            guard ok else {
-                showToast("请先允许通知权限，手表才能经 ANCS 显示左转/右转", icon: "exclamationmark.triangle.fill")
-                return
+            if !navigation.watchOnlySilentOnPhone {
+                let ok = await notifications.requestAuthorization()
+                guard ok else {
+                    showToast("请先允许通知权限，或开启「仅推手表震动亮屏」", icon: "exclamationmark.triangle.fill")
+                    return
+                }
             }
-            navigation.sendDemoTurnToWatch()
-            showToast("已推送模拟转向至手表，留意手腕震动", icon: "arrow.turn.up.right")
+            let pushedBLE = navigation.sendDemoTurnToWatch()
+            if pushedBLE {
+                showToast("已加密直推模拟转向至手表屏幕（手机零弹窗）", icon: "arrow.turn.up.right")
+            } else if navigation.watchOnlySilentOnPhone {
+                showToast("模拟转向已生成（连接手表后将直接震动亮屏）", icon: "applewatch.radiowaves.left.and.right")
+            } else {
+                showToast("已发送模拟转向通知", icon: "arrow.turn.up.right")
+            }
         }
     }
 
@@ -399,10 +612,9 @@ final class AppState: ObservableObject {
             default:
                 appNotificationRules[idx].isAllowed = true
             }
-            let r = appNotificationRules[idx]
-            ble.sendCommand(XiaomiWearProtocol.buildNotificationAppFilter(bundleID: r.id, allowed: r.isAllowed))
         }
-        showToast("已批量下发手表 ANCS 消息白名单", icon: "checkmark.shield.fill")
+        ble.sendCommand(XiaomiWearProtocol.buildScreenOnNotifications(true))
+        showToast("已更新消息白名单规则", icon: "checkmark.shield.fill")
     }
 
     func addSMSBlockedKeyword(_ raw: String) {
@@ -438,9 +650,7 @@ final class AppState: ObservableObject {
 
     func deleteAlarm(_ alarm: WatchAlarm) {
         alarms.removeAll { $0.id == alarm.id }
-        var disabled = alarm
-        disabled.isEnabled = false
-        ble.sendCommand(XiaomiWearProtocol.buildAlarmUpdate(disabled))
+        ble.sendCommand(XiaomiWearProtocol.buildAlarmDelete(alarm))
         showToast("已移除闹钟 \(alarm.formattedTime)", icon: "trash.fill")
     }
 
@@ -450,26 +660,17 @@ final class AppState: ObservableObject {
             appendLog(.info, "正在请求 Open-Meteo 气象（免费免 Key）…")
             let latest = await weather.fetchLiveWeather()
             ble.sendCommand(XiaomiWearProtocol.buildWeatherPush(latest))
-            showToast("已推表：\(latest.cityName) \(Int(latest.temperatureC.rounded()))° \(latest.conditionText)", icon: "sun.max.fill")
+            showToast("已加密推表：\(latest.cityName) \(Int(latest.temperatureC.rounded()))° \(latest.conditionText)", icon: "sun.max.fill")
         }
     }
 
-    // MARK: - HealthKit
+    // MARK: - HealthKit (Zero Secondary Confirmation)
 
     func syncFullHealthToHealthKit() {
         guard !isSyncingHealthKit else { return }
-        #if FREE_SIGN_NO_HEALTHKIT
         commitHealthBundleNow()
-        #else
-        if !hasLiveWatchHealthData {
-            showDemoHealthWriteAlert = true
-        } else {
-            commitHealthBundleNow()
-        }
-        #endif
     }
 
-    /// 从 Apple 健康真实回读睡眠、心率、步数、HRV、血氧、VO2max 与 28 日负荷，直接驱动身体电量与训练负荷
     func refreshFromAppleHealth(silent: Bool = false) async {
         guard !isReadingHealthKit else { return }
         isReadingHealthKit = true
@@ -478,19 +679,18 @@ final class AppState: ObservableObject {
         do {
             let history = try await healthKit.fetchRealHealthHistory()
             applyHealthKitHistory(history)
-            let fmt = DateFormatter()
-            fmt.dateFormat = "HH:mm"
+            let nowStr = Self.shortTimeFormatter.string(from: Date())
             if history.matchedMetricsCount > 0 {
                 if healthDataSource != .watchBLELive {
                     healthDataSource = .appleHealthHistory
+                    lastSyncText = "健康实测 \(nowStr) · 命中 \(history.matchedMetricsCount) 项"
                 }
-                lastSyncText = "健康实测 \(fmt.string(from: Date())) · 命中 \(history.matchedMetricsCount) 项"
-                appendLog(.rx, "Apple 健康历史回读成功：命中 \(history.matchedMetricsCount) 项真实记录，已刷新身体电量与 7/28 日负荷")
+                appendLog(.rx, "Apple 健康历史回读成功：命中 \(history.matchedMetricsCount) 项真实记录")
                 if !silent {
                     showToast("已读取 Apple 健康 \(history.matchedMetricsCount) 项真实数据", icon: "heart.text.square.fill")
                 }
             } else {
-                appendLog(.info, "Apple 健康授权成功，但近期暂无历史样本，保留本地预览展示")
+                appendLog(.info, "Apple 健康授权成功，近期暂无历史样本")
                 if !silent {
                     showToast("HealthKit 权限已通过，当前暂无历史样本", icon: "checkmark.shield.fill")
                 }
@@ -512,11 +712,15 @@ final class AppState: ObservableObject {
 
     private func applyHealthKitHistory(_ h: HealthKitHistoryBundle) {
         var snap = dailySnapshot
-        if let steps = h.todaySteps { snap.todaySteps = steps }
-        if let kcal = h.todayActiveCalories { snap.activeCalories = kcal }
-        if let dist = h.todayDistanceKm { snap.distanceKm = dist }
-        if let hr = h.latestHeartRate { snap.currentHeartRate = hr }
-        if !h.recentHeartRates.isEmpty { snap.heartRateHistory = h.recentHeartRates }
+        if healthDataSource != .watchBLELive {
+            if let steps = h.todaySteps { snap.todaySteps = steps }
+            if let kcal = h.todayActiveCalories { snap.activeCalories = kcal }
+            if let dist = h.todayDistanceKm { snap.distanceKm = dist }
+            if let hr = h.latestHeartRate { snap.currentHeartRate = hr }
+        }
+        if !h.recentHeartRates.isEmpty && healthDataSource != .watchBLELive {
+            snap.heartRateHistory = h.recentHeartRates
+        }
         if let rhr = h.latestRestingHR { snap.restingHeartRate = rhr }
         if let baseRHR = h.baseline28RestingHR { snap.baselineRestingHR = baseRHR }
         if let spo2 = h.latestSpO2 { snap.latestSpO2 = spo2 }
@@ -549,7 +753,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 触发系统 HealthKit 授权并立即回读真实历史数据（不写入示例假数据）
     func testHealthKitAuthorizationOnly() {
         guard !isSyncingHealthKit else { return }
         haptic(.light)
@@ -579,8 +782,8 @@ final class AppState: ObservableObject {
             } catch {
                 #if FREE_SIGN_NO_HEALTHKIT
                 exportHealthPayloadToClipboard()
-                appendLog(.info, "免费自签兜底：已复制睡眠四分期与体能 JSON 到剪贴板（可由快捷指令写入 Apple 健康）")
-                showToast("已复制健康 JSON 到剪贴板，可用快捷指令写入 Apple 健康", icon: "doc.on.clipboard.fill")
+                appendLog(.info, "免费自签兜底：已复制睡眠四分期与体能 JSON 到剪贴板")
+                showToast("已复制健康 JSON 到剪贴板", icon: "doc.on.clipboard.fill")
                 #else
                 appendLog(.warn, "HealthKit 写入失败: \(error.localizedDescription)")
                 showToast("写入失败：请在系统健康中授予权限", icon: "exclamationmark.triangle.fill")
@@ -634,9 +837,9 @@ final class AppState: ObservableObject {
             showToast("请输入有效的 32 位十六进制密钥", icon: "exclamationmark.triangle.fill")
             return false
         }
-        appendLog(.info, "Auth Key 已安全写入本机 Keychain")
-        ble.initiateAuthHandshakeIfAvailable()
-        showToast("密钥已保存并尝试验证握手", icon: "key.fill")
+        appendLog(.info, "Auth Key 已安全写入本机 Keychain，立即发起 miwear-auth 双向握手")
+        ble.startEncryptedHandshake(isAutoRecovery: false)
+        showToast("密钥已保存，正在与手表建立加密会话…", icon: "key.fill")
         return true
     }
 
@@ -650,11 +853,12 @@ final class AppState: ObservableObject {
 
     func exportAllLogsText() -> String {
         var lines: [String] = [
-            "=== GlacierWatch K65 实机联调日志 ===",
-            "设备: \(ble.connectedDeviceName) | 状态: \(ble.connectionPhase.title)",
+            "=== GlacierWatch K65 v2.1 实机联调日志 ===",
+            "设备: \(ble.connectedDeviceName) | 状态: \(ble.connectionPhase.title) | 加密就绪: \(ble.isAuthenticated)",
+            "型号: \(ble.hardwareInfo.modelCode ?? "-") | 固件: \(ble.hardwareInfo.firmwareVersion ?? "-") | 充电: \(ble.hardwareInfo.isCharging) | 佩戴: \(ble.hardwareInfo.isWorn.map(String.init) ?? "-")",
             "厂商: \(ble.hardwareInfo.manufacturer ?? "-") | BLE栈: \(ble.hardwareInfo.bleStackRevision ?? "-") | HW: \(ble.hardwareInfo.hardwareRevision ?? "-")",
             "MAC: \(ble.hardwareInfo.macAddress ?? "-") | FDAB/0001: \(ble.hardwareInfo.wearSDPHex ?? "-") | FE95/0050: \(ble.hardwareInfo.miServiceVersionHex ?? "-")",
-            "就绪通道: \(ble.availableWriteChannels.map(\.shortLabel).joined(separator: ", "))",
+            "真表表盘数: \(ble.installedWatchfaces.count) | 就绪通道: \(ble.availableWriteChannels.map(\.shortLabel).joined(separator: ", "))",
             "--- GATT ---"
         ]
         lines.append(contentsOf: ble.discoveredGATTDetails)
@@ -666,7 +870,7 @@ final class AppState: ObservableObject {
     func copyAllLogsToClipboard() {
         UIPasteboard.general.string = exportAllLogsText()
         haptic(.light)
-        showToast("已复制完整 GATT 与收发日志到剪贴板", icon: "doc.on.clipboard.fill")
+        showToast("已复制完整协议与解密日志到剪贴板", icon: "doc.on.clipboard.fill")
     }
 
     // MARK: - Local Persistence

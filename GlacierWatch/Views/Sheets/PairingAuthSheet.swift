@@ -98,7 +98,14 @@ struct PairingAuthSheet: View {
                 }
 
                 if app.ble.hardwareInfo.hasAnyInfo {
-                    Section(header: Text("已读取的真机硬件信息（0x180A / SDP 只读）")) {
+                    Section(header: Text("已读取的真机硬件与加密通道状态")) {
+                        infoRow("会话状态", app.ble.connectionPhase.title)
+                        if let model = app.ble.hardwareInfo.modelCode, !model.isEmpty {
+                            infoRow("型号代号", model)
+                        }
+                        if let fw = app.ble.hardwareInfo.firmwareVersion, !fw.isEmpty {
+                            infoRow("真机固件", "v\(fw)")
+                        }
                         if let mfg = app.ble.hardwareInfo.manufacturer {
                             infoRow("制造商", mfg)
                         }
@@ -115,9 +122,6 @@ struct PairingAuthSheet: View {
                         if let mac = app.ble.hardwareInfo.macAddress {
                             infoRow("MAC 地址", mac)
                         }
-                        if let sdp = app.ble.hardwareInfo.wearSDPHex {
-                            infoRow("FDAB/0001 SDP", sdp)
-                        }
                         if let miVer = app.ble.hardwareInfo.miServiceVersionHex {
                             infoRow("FE95/0050 版本", miVer)
                         }
@@ -126,7 +130,7 @@ struct PairingAuthSheet: View {
 
                 Section(
                     header: Text("第二步：32 位本地配对密钥（Auth Key）"),
-                    footer: Text("填入从小米云端提取的 32 位十六进制 token（仅存本机 iOS Keychain，永不上传任何服务器）。连表默认保持 100% 只读枚举，点击下方按钮或进入「协议实验室」可手动触发指定通道的 miwear-auth 握手。")
+                    footer: Text("填入从小米云端提取的 32 位十六进制 token（仅存本机 iOS Keychain，永不上传任何服务器）。保存后，每次连上 0xFE95 通道将自动完成 miwear-auth 双向挑战与 AES-128-CCM 加密会话，自动同步电量、固件、表盘与实时步数/心率。")
                 ) {
                     TextField("32 位十六进制 Auth Key（不含空格）", text: $authKeyInput)
                         .font(.system(size: 13, design: .monospaced))
@@ -134,26 +138,26 @@ struct PairingAuthSheet: View {
                         .disableAutocorrection(true)
 
                     Button {
+                        if app.saveAuthKeyAndHandshake(authKeyInput) {
+                            dismiss()
+                        }
+                    } label: {
+                        Text("保存密钥并立即建立 AES-128-CCM 加密会话")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(GlacierTheme.appleIndigo)
+                    }
+
+                    Button {
                         if KeychainStore.saveAuthKey(authKeyInput) {
-                            app.appendLog(.info, "Auth Key 已安全写入本机 Keychain（未自动发包）")
+                            app.appendLog(.info, "Auth Key 已安全写入本机 Keychain")
                             app.showToast("32 位密钥已存入本机 Keychain", icon: "key.fill")
                         } else {
                             app.showToast("请输入有效的 32 位十六进制密钥", icon: "exclamationmark.triangle.fill")
                         }
                     } label: {
-                        Text("仅存入 Keychain（安全只读，不发包）")
-                            .font(.system(size: 14, weight: .semibold))
+                        Text("仅保存至 Keychain（下次连表自动握手）")
+                            .font(.system(size: 13.5, weight: .medium))
                             .foregroundColor(GlacierTheme.deepBlue)
-                    }
-
-                    Button {
-                        if app.saveAuthKeyAndHandshake(authKeyInput) {
-                            dismiss()
-                        }
-                    } label: {
-                        Text("存入并向当前通道（\(app.ble.selectedWriteChannel.shortLabel)）发起握手")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundColor(GlacierTheme.appleIndigo)
                     }
 
                     if KeychainStore.loadAuthKey() != nil {
@@ -165,6 +169,13 @@ struct PairingAuthSheet: View {
                             Text("清除已保存密钥")
                         }
                     }
+                }
+
+                Section(header: Text("双 App 共存与 NFC 交通卡贴士")) {
+                    Text("提示：手表内 2 张 NFC 交通卡独立运行于安全芯片，日常骑行/控表时可在 iPhone 后台上滑关闭『小米运动健康』进程（切勿点解绑！），避免后台进程与 GlacierWatch 争抢同一个 AES-CCM 加密计数器。")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                        .padding(.vertical, 2)
                 }
             }
             .navigationTitle("配对与本地密钥")

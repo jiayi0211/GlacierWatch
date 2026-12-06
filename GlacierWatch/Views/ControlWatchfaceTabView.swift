@@ -331,12 +331,47 @@ struct ControlWatchfaceTabView: View {
     // MARK: - 3. Watchface, Weather, Side Button, Alarms, Sensors
 
     private var watchfaceCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 11) {
             HStack {
-                Text("已安装表盘（实时联动）").font(.system(size: 13.5, weight: .bold))
+                Text("已安装表盘（真机实时切换）")
+                    .font(.system(size: 13.5, weight: .bold))
                 Spacer()
-                Text(app.selectedWatchFace.displayName).font(.system(size: 11.5)).foregroundColor(.secondary)
+                Button {
+                    app.refreshInstalledWatchfaces()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text("刷新真表表盘")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundColor(GlacierTheme.deepBlue)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(Capsule().fill(GlacierTheme.accentBlue.opacity(0.14)))
+                }
+                .buttonStyle(.plain)
             }
+
+            if !app.ble.installedWatchfaces.isEmpty {
+                installedWatchfaceListSection
+                Divider().opacity(0.5)
+            } else {
+                Text("连表完成加密握手后自动加载真表内全部已安装表盘，轻点即可秒切物理屏幕表盘。")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+
+            HStack {
+                Text("3D 舞台预览外观")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Text(app.selectedWatchFace.displayName)
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+
             HStack(spacing: 8) {
                 ForEach(WatchFaceStyle.allCases) { style in
                     let selected = app.selectedWatchFace == style
@@ -367,6 +402,70 @@ struct ControlWatchfaceTabView: View {
             }
         }
         .glacierCard()
+    }
+
+    private var installedWatchfaceListSection: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(app.ble.installedWatchfaces) { item in
+                installedWatchfaceRow(item)
+            }
+        }
+    }
+
+    private func installedWatchfaceRow(_ item: InstalledWatchfaceItem) -> some View {
+        Button {
+            app.selectInstalledWatchface(item)
+        } label: {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(item.isActive ? GlacierTheme.mint : Color.secondary.opacity(0.28))
+                    .frame(width: 8, height: 8)
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    HStack(spacing: 6) {
+                        Text(item.displayTitle)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                        if item.isActive {
+                            Text("当前使用")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundColor(GlacierTheme.mint)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(GlacierTheme.mint.opacity(0.14)))
+                        }
+                    }
+                    Text("ID: \(item.id)\(item.canDelete ? " · 用户表盘" : " · 系统内置")")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Text(item.isActive ? "已启用" : "切换")
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundColor(item.isActive ? GlacierTheme.mint : GlacierTheme.deepBlue)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule()
+                            .fill(item.isActive ? GlacierTheme.mint.opacity(0.12) : GlacierTheme.accentBlue.opacity(0.14))
+                    )
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8.5)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(item.isActive ? GlacierTheme.mint.opacity(0.08) : Color.secondary.opacity(0.06))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(item.isActive ? GlacierTheme.mint.opacity(0.45) : Color.clear, lineWidth: 1)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private var weatherPushCard: some View {
@@ -511,7 +610,7 @@ struct ControlWatchfaceTabView: View {
                         .foregroundColor(GlacierTheme.heartRed)
                 }
             } else {
-                Text("手机锁屏放兜里，按 Apple 地图（高德数据）路线在路口震动手表提示「⬅️左转 / ➡️右转 / ⬆️直行」；也支持地铁倒计时与公交 GPS 围栏。")
+                Text("骑行纯手表静默导航：通过加密蓝牙直推手表屏幕亮屏强震提示「⬅️左转 / ➡️右转 / ⬆️直行」，无需锁屏、绝不在手机弹通知横幅打扰。")
                     .font(.system(size: 11.5))
                     .foregroundColor(.secondary)
 

@@ -134,11 +134,19 @@ struct ActiveTurnNavigation: Equatable {
     var currentDetail: String
 }
 
-/// 锁屏实景转向导航引擎（基于苹果免费 MapKit MKDirections — 国内走高德底层路线数据）
-/// 原理：开启导航后启用后台高精度 GPS，手机锁屏放兜里时持续追踪折线进度，
-/// 临近路口自动向 Redmi Watch 2 发送「⬅️ 左转 / ➡️ 右转 / ⬆️ 直行 / ↩️ 掉头」时效性 ANCS 强震提示，
-/// 到达或手动停止后立即关闭后台定位，日常零耗电。
+/// 骑行/步行纯手表静默转向导航引擎（基于 Apple MapKit `MKDirections` 国内高德数据 + `XiaomiBleProtocolV1` 直推手表卡片）
+/// 默认开启 `watchOnlySilentOnPhone = true`：
+/// - 所有路口转向提醒通过加密 BLE (`7,1` 清除旧卡 + `7,0` 新转向卡) 直接震动并点亮 Redmi Watch 2 屏幕；
+/// - 手机端完全不弹本地通知横幅，无论手机锁屏揣兜里还是亮屏挂车把上，手表均能亮屏强震提示转向！
 final class TurnByTurnNavigationService: NSObject, ObservableObject {
+    private static let watchOnlyPrefKey = "glacierwatch.nav.watchOnlySilentOnPhone"
+
+    @Published var watchOnlySilentOnPhone: Bool = true {
+        didSet {
+            UserDefaults.standard.set(watchOnlySilentOnPhone, forKey: Self.watchOnlyPrefKey)
+        }
+    }
+
     @Published var previewDestination: TransitSearchPlace?
     @Published var previewSteps: [NavigationStepItem] = []
     @Published var previewTotalDistance: Double = 0
@@ -149,6 +157,8 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
     @Published var activeNav: ActiveTurnNavigation?
 
     var onNavEvent: ((String) -> Void)?
+    var onPushTurnToWatchBLE: ((TurnDirection, String, String) -> Bool)?
+    var onClearTurnOnWatchBLE: (() -> Void)?
 
     private let locationManager = CLLocationManager()
     private weak var notificationService: LocalNotificationService?
@@ -163,6 +173,11 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        if UserDefaults.standard.object(forKey: Self.watchOnlyPrefKey) != nil {
+            watchOnlySilentOnPhone = UserDefaults.standard.bool(forKey: Self.watchOnlyPrefKey)
+        } else {
+            watchOnlySilentOnPhone = true
+        }
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.distanceFilter = 5
@@ -176,6 +191,21 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
     func requestLocationPermission() {
         locationManager.requestAlwaysAuthorization()
         locationManager.requestLocation()
+    }
+
+    // MARK: - 统一转向推送出口（默认纯手表加密直推，零手机横幅打扰）
+
+    @discardableResult
+    private func emitWatchTurnPrompt(direction: TurnDirection, headline: String, detail: String) -> Bool {
+        let pushedViaBLE = onPushTurnToWatchBLE?(direction, headline, detail) ?? false
+        if !watchOnlySilentOnPhone {
+            notificationService?.fireTurnByTurnWatchAlert(
+                arrow: direction.arrowEmoji,
+                headline: headline,
+                detail: detail
+            )
+        }
+        return pushedViaBLE
     }
 
     // MARK: - 1. 算路预览（MKDirections，国内免 Key 走高德数据）
@@ -214,15 +244,21 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 2. 启动 / 停止锁屏导航
+    // MARK: - 2. 启动 / 停止骑行转向导航
 
     func startNavigation(to place: TransitSearchPlace, mode: NavTransportMode) {
         if previewDestination?.name == place.name && !previewSteps.isEmpty {
-            beginActiveSession(destinationName: place.name, destPoint: NavGeoPoint(lat: place.latitude, lon: place.longitude), mode: mode, steps: previewSteps, totalDistance: previewTotalDistance, expectedTime: previewExpectedTime)
+            beginActiveSession(
+                destinationName: place.name,
+                destPoint: NavGeoPoint(lat: place.latitude, lon: place.longitude),
+                mode: mode,
+                steps: previewSteps,
+                totalDistance: previewTotalDistance,
+                expectedTime: previewExpectedTime
+            )
             return
         }
 
-        // 若尚未算路，先算路再直接启动
         isCalculatingRoute = true
         routeError = nil
         let req = MKDirections.Request()
@@ -243,7 +279,14 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
                 self.previewSteps = built
                 self.previewTotalDistance = route.distance
                 self.previewExpectedTime = route.expectedTravelTime
-                self.beginActiveSession(destinationName: place.name, destPoint: NavGeoPoint(lat: place.latitude, lon: place.longitude), mode: mode, steps: built, totalDistance: route.distance, expectedTime: route.expectedTravelTime)
+                self.beginActiveSession(
+                    destinationName: place.name,
+                    destPoint: NavGeoPoint(lat: place.latitude, lon: place.longitude),
+                    mode: mode,
+                    steps: built,
+                    totalDistance: route.distance,
+                    expectedTime: route.expectedTravelTime
+                )
             }
         }
     }
@@ -282,7 +325,6 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
             currentDetail: detail
         )
 
-        // 开启锁屏后台 GPS 追踪（仅在导航进行中开启）
         locationManager.activityType = (mode == .driving) ? .automotiveNavigation : .fitness
         locationManager.requestAlwaysAuthorization()
         locationManager.allowsBackgroundLocationUpdates = true
@@ -290,12 +332,13 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
         locationManager.showsBackgroundLocationIndicator = true
         locationManager.startUpdatingLocation()
 
-        notificationService?.fireTurnByTurnWatchAlert(
-            arrow: dir.arrowEmoji,
+        _ = emitWatchTurnPrompt(
+            direction: dir,
             headline: "导航开始 · \(headline)",
             detail: "前往「\(destinationName)」· \(detail)"
         )
-        onNavEvent?("已开启锁屏转向导航 -> \(destinationName)（共 \(steps.count) 步，锁屏后将自动推表提示左转/右转/直行）")
+        let modeHint = watchOnlySilentOnPhone ? "纯手表静默直推（手机零弹窗）" : "手表 + 手机通知同步"
+        onNavEvent?("已开启骑行转向导航 -> \(destinationName)（共 \(steps.count) 步 · \(modeHint)）")
     }
 
     func stopNavigation() {
@@ -303,37 +346,39 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
         locationManager.stopUpdatingLocation()
         locationManager.allowsBackgroundLocationUpdates = false
         locationManager.showsBackgroundLocationIndicator = false
+        onClearTurnOnWatchBLE?()
         notificationService?.clearNavigationAlerts()
-        onNavEvent?("已结束锁屏转向导航并关闭后台 GPS")
+        onNavEvent?("已结束转向导航，已清除手表导航卡片并关闭后台 GPS")
     }
 
-    /// 在家沙发上即可测试手表锁屏转向推送效果（依次推送：直行 -> 80米右转 -> 立即右转 -> 50米左转 -> 到达）
-    func sendDemoTurnToWatch() {
+    /// 模拟转向测试：通过加密 BLE 直推手表亮屏强震显示（手机零弹窗打扰）
+    @discardableResult
+    func sendDemoTurnToWatch() -> Bool {
         let samples: [(TurnDirection, String, String)] = [
-            (.straight, "直行 280米", "沿建国门外大街直行 · 下一步右转（锁屏测试）"),
+            (.straight, "直行 280米", "沿建国门外大街直行 · 下一步右转"),
             (.right, "80米后右转", "准备右转进入东三环中路 · 剩余 1.2km"),
             (.right, "前方立即右转！", "立即右转进入东三环中路"),
             (.left, "50米后左转", "准备左转进入光华路 · 剩余 420m"),
             (.uTurn, "前方 40米 掉头", "请注意对向来车安全掉头"),
-            (.arrive, "已到达目的地", "导航结束，后台定位已自动关闭")
+            (.arrive, "已到达目的地", "骑行导航完成，祝出行愉快")
         ]
         let item = samples[demoStepCursor % samples.count]
         demoStepCursor += 1
-        notificationService?.fireTurnByTurnWatchAlert(arrow: item.0.arrowEmoji, headline: item.1, detail: item.2)
-        onNavEvent?("已向手表发送模拟转向：\(item.0.arrowEmoji) \(item.1)")
+        let pushedBLE = emitWatchTurnPrompt(direction: item.0, headline: item.1, detail: item.2)
+        onNavEvent?("模拟转向直推手表：\(item.0.arrowEmoji) \(item.1) (BLE直推=\(pushedBLE), 手机零弹窗=\(watchOnlySilentOnPhone))")
+        return pushedBLE
     }
 
-    // MARK: - 3. 实时位置推进与偏航重算（锁屏后台运行）
+    // MARK: - 3. 实时位置推进与偏航重算
 
     private func processLocationUpdate(_ loc: CLLocation) {
         lastLocation = loc
         guard var nav = activeNav, !nav.steps.isEmpty else { return }
 
-        // 检查是否已抵达最终目的地
         let distToDest = loc.distance(from: nav.destinationPoint.location)
         if distToDest <= 25 {
-            notificationService?.fireTurnByTurnWatchAlert(
-                arrow: TurnDirection.arrive.arrowEmoji,
+            _ = emitWatchTurnPrompt(
+                direction: .arrive,
                 headline: "已到达：\(nav.destinationName)",
                 detail: "导航已完成，后台定位已自动关闭。"
             )
@@ -346,7 +391,6 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
         let currentStep = nav.steps[idx]
         let distToManeuver = loc.distance(from: currentStep.maneuverPoint.location)
 
-        // 如果已经走过当前转弯点（距离下一个步骤路径更近且距当前转弯点 < 30m），推进到下一步
         if idx + 1 < nav.steps.count {
             let nextStep = nav.steps[idx + 1]
             let distToNextPath = Self.minDistance(from: loc, to: nextStep.pathPoints)
@@ -359,7 +403,7 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
                     announcedStraightSteps.insert(idx)
                     let straightHeadline = "直行 \(Self.formatMeters(entered.distanceMeters))"
                     let detail = "下一步 \(upcomingDir.actionWord) · \(entered.instruction)"
-                    notificationService?.fireTurnByTurnWatchAlert(arrow: TurnDirection.straight.arrowEmoji, headline: straightHeadline, detail: detail)
+                    _ = emitWatchTurnPrompt(direction: .straight, headline: straightHeadline, detail: detail)
                 }
             }
         }
@@ -369,7 +413,6 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
         let maneuverDist = loc.distance(from: stepNow.maneuverPoint.location)
         let upcomingDir = upcomingStep.direction
 
-        // 估算剩余总距离与时间
         let tailDist = nav.steps.dropFirst(idx + 1).reduce(0.0) { $0 + $1.distanceMeters }
         let remDist = maneuverDist + tailDist
         let speed = max(nav.mode == .driving ? 6.0 : 1.3, loc.speed > 0.5 ? loc.speed : (nav.mode == .driving ? 8.0 : 1.4))
@@ -382,21 +425,21 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
         nav.currentDetail = Self.formatDetail(instruction: upcomingStep.instruction, remainingMeters: remDist)
         activeNav = nav
 
-        // 阶段 1：提前预告（步行 85m / 驾车 150m）
+        // 阶段 1：提前预告（步行/骑行 85m / 驾车 150m）
         if maneuverDist <= nav.mode.preAlertMeters && maneuverDist > nav.mode.immediateAlertMeters && !preAlertedSteps.contains(idx) {
             preAlertedSteps.insert(idx)
-            notificationService?.fireTurnByTurnWatchAlert(
-                arrow: upcomingDir.arrowEmoji,
+            _ = emitWatchTurnPrompt(
+                direction: upcomingDir,
                 headline: "\(Self.formatMeters(maneuverDist))后\(upcomingDir.actionWord)",
                 detail: nav.currentDetail
             )
         }
 
-        // 阶段 2：临近路口强震执行（步行 24m / 驾车 45m）
+        // 阶段 2：临近路口强震执行（步行/骑行 24m / 驾车 45m）
         if maneuverDist <= nav.mode.immediateAlertMeters && !immediateAlertedSteps.contains(idx) {
             immediateAlertedSteps.insert(idx)
-            notificationService?.fireTurnByTurnWatchAlert(
-                arrow: upcomingDir.arrowEmoji,
+            _ = emitWatchTurnPrompt(
+                direction: upcomingDir,
                 headline: "前方立即\(upcomingDir.actionWord)！",
                 detail: upcomingStep.instruction
             )
@@ -433,8 +476,8 @@ final class TurnByTurnNavigationService: NSObject, ObservableObject {
                 current.currentDirection = nextDir
                 current.currentHeadline = "已重算 · \(Self.formatMeters(rebuilt[0].distanceMeters))后\(nextDir.actionWord)"
                 self.activeNav = current
-                self.notificationService?.fireTurnByTurnWatchAlert(
-                    arrow: nextDir.arrowEmoji,
+                _ = self.emitWatchTurnPrompt(
+                    direction: nextDir,
                     headline: current.currentHeadline,
                     detail: rebuilt.count > 1 ? rebuilt[1].instruction : rebuilt[0].instruction
                 )

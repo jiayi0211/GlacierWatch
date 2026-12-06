@@ -107,24 +107,6 @@ struct MainContainerView: View {
                 .presentationDragIndicator(.visible)
         }
         #endif
-        .alert(
-            app.healthDataSource == .appleHealthHistory ? "当前数据来自 Apple 健康回读" : "当前为本地预览示例数据",
-            isPresented: $app.showDemoHealthWriteAlert
-        ) {
-            Button(app.healthDataSource == .appleHealthHistory ? "刷新读取 Apple 健康最新数据（推荐）" : "授权并读取我的 Apple 健康真实数据（推荐）") {
-                app.testHealthKitAuthorizationOnly()
-            }
-            Button("仍向 Apple 健康写入当前汇总") {
-                app.commitHealthBundleNow()
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text(
-                app.healthDataSource == .appleHealthHistory
-                    ? "当前页面展示的是刚从你手机 Apple 健康读回的真实记录，无需重复写回。若需更新请直接刷新读取；待手表蓝牙直连拿到新体征后再回写。"
-                    : "尚未读取真实健康记录。点推荐项可先授权并直接读取你 iPhone 里的真实睡眠、心率、步数与 28 日负荷，绝不写入假数据。"
-            )
-        }
     }
 
     // MARK: - Dinggao Obsidian Optical Island (Turn-by-Turn Navigation)
