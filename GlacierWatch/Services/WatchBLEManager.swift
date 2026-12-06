@@ -25,6 +25,8 @@ final class WatchBLEManager: NSObject, ObservableObject {
     var onLog: ((BLELogEntry.Direction, String) -> Void)?
     var onIncomingPayload: ((Data) -> Void)?
     var onParsedEvent: ((XiaomiParsedEvent) -> Void)?
+    var onActivityDecryptedSlice: ((Data, UInt64) -> Void)?
+    var onRehandshakeStarted: ((String) -> Void)?
     var onAuthenticated: (() -> Void)?
     var onUnexpectedDisconnect: ((String) -> Void)?
 
@@ -67,9 +69,46 @@ final class WatchBLEManager: NSObject, ObservableObject {
     private var rxChunkTimeoutWorkItem: DispatchWorkItem?
     private var rxMissingRetryCount: Int = 0
 
-    // L1 Activity Multi-Packet ACK State (0x0053)
-    private var actExpectedChunks: Int = 0
-    private var actReceivedCount: Int = 0
+    // L1 Activity Dedicated RX State Machine (0x0053, 严格与 0051 隔离且强制要求 AES-CCM 加密！)
+    private let activityRxChannel = XiaomiV1RxChannel(
+        channelLabel: "FE95/0053",
+        requireEncryption: true,
+        missingChunkTimeout: 1.8,
+        maxMissingRetries: 3
+    )
+
+    // 集中管理 (8,45) 1Hz 实时流的期望状态与 0053 同步暂停状态（避免一键同步或握手定时重开实时流撞包）
+    private(set) var isRealtimeStreamPausedForActivitySync: Bool = false
+    private var desiredRealtimeStreamEnabled: Bool = true
+
+    var activitySessionGeneration: UInt64 {
+        activityRxChannel.connectionGeneration
+    }
+
+    func abortActivityL1Frame(reason: String? = nil) {
+        activityRxChannel.abortCurrentFrame(reason: reason)
+    }
+
+    func requestRealtimeStreamEnabled(_ enabled: Bool) {
+        desiredRealtimeStreamEnabled = enabled
+        guard isAuthenticated else { return }
+        if enabled && isRealtimeStreamPausedForActivitySync {
+            onLog?(.info, "[实时流] 0053 原始健康文件同步进行中，已暂缓重新开启 (8,45) 实时流")
+            return
+        }
+        sendCommand(XiaomiWearProtocol.buildRealTimeStatsEnable(enabled))
+    }
+
+    func setRealtimeStreamPausedForActivitySync(_ paused: Bool) {
+        isRealtimeStreamPausedForActivitySync = paused
+        if paused {
+            if isAuthenticated {
+                sendCommand(XiaomiWearProtocol.buildRealTimeStatsEnable(false))
+            }
+        } else if desiredRealtimeStreamEnabled && isAuthenticated {
+            sendCommand(XiaomiWearProtocol.buildRealTimeStatsEnable(true))
+        }
+    }
 
     // L1 Watchface Mass DataUpload State (0x0055, incrementNonce = false)
     private var pendingUploadWatchfaceID: String?
@@ -90,7 +129,27 @@ final class WatchBLEManager: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        configureActivityRxChannel()
         centralManager = CBCentralManager(delegate: self, queue: nil)
+    }
+
+    private func configureActivityRxChannel() {
+        activityRxChannel.onWriteAck = { [weak self] ack in
+            guard let self, let peripheral = self.activePeripheral, peripheral.state == .connected else { return }
+            self.writeAckToCharacteristic(ack, char: self.activityCharacteristic, on: peripheral)
+        }
+        activityRxChannel.maxWriteLengthProvider = { [weak self] in
+            self?.activePeripheral?.maximumWriteValueLength(for: .withoutResponse) ?? 20
+        }
+        activityRxChannel.onDecryptedMessage = { [weak self] plain, gen in
+            self?.onActivityDecryptedSlice?(plain, gen)
+        }
+        activityRxChannel.onAuthFailure = { [weak self] reason in
+            self?.triggerAutoRehandshakeIfNeeded(reason: reason)
+        }
+        activityRxChannel.onLog = { [weak self] dir, msg in
+            self?.onLog?(dir, msg)
+        }
     }
 
     // MARK: - Discovery & Auto-Connect (Zero Unbind / Safe for NFC Transit Cards)
@@ -278,6 +337,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
         guard KeychainStore.loadAuthKey() != nil else { return }
         lastAutoRehandshakeAt = now
         onLog?(.warn, "[\(reason)] 自动重跑一次 miwear-auth 握手以恢复加密计数器…")
+        onRehandshakeStarted?(reason)
         startEncryptedHandshake(isAutoRecovery: true)
     }
 
@@ -652,27 +712,8 @@ final class WatchBLEManager: NSObject, ObservableObject {
     }
 
     private func handleActivityChannelNotification(_ data: Data, on peripheral: CBPeripheral) {
-        let bytes = [UInt8](data)
-        guard bytes.count >= 3 else { return }
-        let chunkId = UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
-
-        if chunkId == 0 {
-            if bytes[2] == 0x02 {
-                writeAckToCharacteristic(Self.singlePacketAck, char: activityCharacteristic, on: peripheral)
-            } else if bytes[2] == 0x00 && bytes.count >= 6 {
-                actExpectedChunks = Int(UInt16(bytes[4]) | (UInt16(bytes[5]) << 8))
-                actReceivedCount = 0
-                writeAckToCharacteristic(Self.chunkStartAck, char: activityCharacteristic, on: peripheral)
-            }
-        } else if actExpectedChunks > 0 {
-            actReceivedCount += 1
-            if actReceivedCount >= actExpectedChunks {
-                writeAckToCharacteristic(Self.chunkEndAck, char: activityCharacteristic, on: peripheral)
-                onLog?(.rx, "[FE95/0053] 已确认接收 \(actExpectedChunks) 片运动明细记录")
-                actExpectedChunks = 0
-                actReceivedCount = 0
-            }
-        }
+        _ = peripheral
+        activityRxChannel.receive(packet: data, sessionKeys: sessionKeys)
     }
 
     private func writeAckToCharacteristic(_ ack: Data, char: CBCharacteristic?, on peripheral: CBPeripheral) {
@@ -1009,9 +1050,10 @@ final class WatchBLEManager: NSObject, ObservableObject {
             }
             drainTxQueue()
 
-            // 2) 延迟 0.6s 再启动每秒推送的 (8,45) 实时步数/心率流，避免打断 (4,0) 多包表盘列表回传！
+            // 2) 延迟 0.6s 再启动每秒推送的 (8,45) 实时步数/心率流（若处于 0053 同步暂停或用户关闭态则不开启）
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                 guard let self, self.isAuthenticated else { return }
+                guard !self.isRealtimeStreamPausedForActivitySync && self.desiredRealtimeStreamEnabled else { return }
                 self.sendCommand(XiaomiWearProtocol.buildRealTimeStatsEnable(true))
             }
 
@@ -1123,6 +1165,10 @@ final class WatchBLEManager: NSObject, ObservableObject {
             onLog?(.rx, "[实时流] 步数=\(steps ?? -1) 热量=\(calories ?? -1)kcal 心率=\(heartRate ?? -1)bpm 站立=\(standingHours ?? -1)h")
             onParsedEvent?(event)
 
+        case .activityFileList(let subtype, let ids, let status, let isMalformed):
+            onLog?(.rx, "[健康清单 8,\(subtype)] 收到 \(ids.count) 份原始文件 ID (status=\(status.map(String.init) ?? "-"), malformed=\(isMalformed))")
+            onParsedEvent?(event)
+
         case .callControlFromWatch(let subtype):
             onLog?(.rx, "[手表挂断/静音 7,\(subtype)] 用户已在手表屏幕停止寻表提醒")
             onParsedEvent?(event)
@@ -1182,8 +1228,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
         rxExpectedChunks = 0
         rxChunks.removeAll()
         rxMissingRetryCount = 0
-        actExpectedChunks = 0
-        actReceivedCount = 0
+        activityRxChannel.reset(incrementGeneration: true)
         cancelWatchfaceUpload(status: nil)
     }
 

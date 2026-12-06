@@ -401,18 +401,22 @@ struct BLELogEntry: Identifiable, Equatable {
     }
 }
 
-struct SleepStageEnumMapping: Codable, Equatable {
+struct SleepStageEnumMapping: Codable, Equatable, Sendable {
     var deepRawValue: Int = 2
     var coreRawValue: Int = 3
     var remRawValue: Int = 4
     var awakeRawValue: Int = 5
     var isHardwareVerified: Bool = false
 
-    func resolve(rawStage: Int) -> SleepStageKind {
+    func resolveOptional(rawStage: Int) -> SleepStageKind? {
         if rawStage == deepRawValue { return .deep }
         if rawStage == coreRawValue { return .core }
         if rawStage == remRawValue { return .rem }
         if rawStage == awakeRawValue { return .awake }
-        return .core
+        return nil
+    }
+
+    func resolve(rawStage: Int) -> SleepStageKind {
+        resolveOptional(rawStage: rawStage) ?? .core
     }
 }

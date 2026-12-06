@@ -97,6 +97,7 @@ enum XiaomiParsedEvent: Equatable {
     case alarmList([WatchAlarm])
     case alarmActionAck(subtype: Int, ackId: Int?, status: Int?)
     case realTimeStats(steps: Int?, calories: Int?, heartRate: Int?, standingHours: Int?, distanceMeters: Int?)
+    case activityFileList(subtype: Int, ids: [WatchFileID], status: Int?, isMalformed: Bool)
     case findPhoneRequest(start: Bool)
     case callControlFromWatch(subtype: Int)
     case ignoredNotificationIconQuery(packageName: String)
@@ -857,21 +858,42 @@ enum XiaomiWearProtocol {
         )
     }
 
-    static func buildActivityFetchToday(forceFull: Bool = true) -> K65CommandFrame {
+    static func buildActivityFetchToday(forceFull: Bool = false) -> K65CommandFrame {
         let payload = wrapCommand(type: .health, subtype: 1) { health in
             health.writeMessage(field: 5) { req in
                 req.writeUInt32(field: 1, value: forceFull ? 1 : 0)
             }
         }
         return K65CommandFrame(
-            summary: "请求今日运动健康数据同步 (8,1)",
+            summary: "请求今日健康文件清单 (8,1)",
             firmwareSymbol: "Fitness.GET_TODAY_IDS",
             payload: payload
         )
     }
 
+    static func buildActivityFetchPast() -> K65CommandFrame {
+        let payload = wrapCommand(type: .health, subtype: 2)
+        return K65CommandFrame(
+            summary: "请求历史健康文件清单 (8,2)",
+            firmwareSymbol: "Fitness.GET_PAST_IDS",
+            payload: payload
+        )
+    }
+
+    /// 请求手表通过 `0xFE95 / 0x0053` 下发单个 7B FileID 对应的原始二进制健康文件（绝不附带 (8,5) 删表指令！）
+    static func buildActivityFileRequest(fileID: WatchFileID) -> K65CommandFrame {
+        let payload = wrapCommand(type: .health, subtype: 3) { health in
+            health.writeBytes(field: 2, value: fileID.rawData)
+        }
+        return K65CommandFrame(
+            summary: "拉取原始健康文件 \(fileID.humanLabel) (8,3)",
+            firmwareSymbol: "Fitness.REQUEST_FILE",
+            payload: payload
+        )
+    }
+
     static func buildFitnessSyncRequest() -> K65CommandFrame {
-        buildActivityFetchToday(forceFull: true)
+        buildActivityFetchToday(forceFull: false)
     }
 
     static func buildUserProfileSync(_ profile: UserBodyProfile) -> K65CommandFrame {
@@ -1325,7 +1347,24 @@ enum XiaomiWearProtocol {
             let pkg = fields.nested(9)?.nested(16)?.string(1) ?? ""
             return .ignoredNotificationIconQuery(packageName: pkg)
 
-        // 8. Health Realtime Stream & Live Workout Stats
+        // 8. Health File Lists (8,1)/(8,2) & Realtime Stream
+        case (8, 1), (8, 2):
+            if let st = status, st != 0 {
+                return .activityFileList(subtype: subtype, ids: [], status: st, isMalformed: false)
+            }
+            guard let health = fields.nested(10) else {
+                // 规范允许空清单省略 health 字段，按合法空清单返回
+                return .activityFileList(subtype: subtype, ids: [], status: status, isMalformed: false)
+            }
+            let rawIDs = health.bytes(2) ?? Data()
+            switch WatchFileID.parseListChecked(from: rawIDs) {
+            case .valid(let ids):
+                return .activityFileList(subtype: subtype, ids: ids, status: status, isMalformed: false)
+            case .malformedLength:
+                return .activityFileList(subtype: subtype, ids: [], status: status, isMalformed: true)
+            }
+        case (8, 3):
+            return .other(type: 8, subtype: 3, status: status, summary: "健康文件请求确认 (8,3)")
         case (8, 47):
             if let health = fields.nested(10),
                let rt = health.nested(39) {

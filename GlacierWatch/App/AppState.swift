@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import Combine
 import UIKit
+import UniformTypeIdentifiers
 
 @MainActor
 final class AppState: ObservableObject {
@@ -34,6 +35,7 @@ final class AppState: ObservableObject {
     @Published var healthDataSource: HealthDataSource = .demoPreview
     @Published var lastSyncText: String = "点击「一键同步手表」拉取真机实时数据"
     @Published var logs: [BLELogEntry] = []
+    @Published var refinedWatchReport: HealthSignalRefinementEngine.RefinedWatchReport? = nil
 
     var hasLiveWatchHealthData: Bool {
         healthDataSource == .watchBLELive
@@ -48,6 +50,8 @@ final class AppState: ObservableObject {
     @Published var forceDarkMode: Bool? = nil { didSet { persistAppearance() } }
 
     let ble = WatchBLEManager()
+    let rawArchive = RawHealthArchive()
+    let activityTransfer = XiaomiActivityTransferCoordinator()
     let healthKit = HealthKitManager()
     let weather = WeatherService()
     let calendar = CalendarSyncService()
@@ -62,6 +66,7 @@ final class AppState: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var toastDismissTask: Task<Void, Never>?
     private var findWatchStopTask: Task<Void, Never>?
+    private var archiveReprocessTask: Task<Void, Never>?
     private var activeNavCardID: UInt32 = 9527
     private var pendingWatchfaceSwitchIndex: Int? = nil
 
@@ -84,6 +89,8 @@ final class AppState: ObservableObject {
         loadPersistedState()
 
         ble.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
+        rawArchive.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
+        activityTransfer.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         healthKit.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         weather.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         calendar.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
@@ -143,8 +150,11 @@ final class AppState: ObservableObject {
 
         ble.onUnexpectedDisconnect = { [weak self] name in
             Task { @MainActor in
-                guard let self, self.settings.disconnectAlertEnabled else { return }
-                self.notifications.fireWatchDisconnectAlert(deviceName: name)
+                guard let self else { return }
+                self.activityTransfer.cancel(reason: "手表蓝牙连接断开")
+                if self.settings.disconnectAlertEnabled {
+                    self.notifications.fireWatchDisconnectAlert(deviceName: name)
+                }
             }
         }
 
@@ -158,7 +168,46 @@ final class AppState: ObservableObject {
             }
         }
 
-        appendLog(.info, "GlacierWatch v2.1 启动 · XiaomiBleProtocolV1 + AES-128-CCM 加密栈已就绪")
+        ble.onActivityDecryptedSlice = { [weak self] plain, gen in
+            Task { @MainActor in
+                self?.activityTransfer.handleDecryptedActivitySlice(plain, sessionGeneration: gen)
+            }
+        }
+
+        ble.onRehandshakeStarted = { [weak self] reason in
+            Task { @MainActor in
+                self?.activityTransfer.cancel(reason: "加密会话重握手：\(reason)")
+            }
+        }
+
+        activityTransfer.onSendCommand = { [weak self] frame in
+            self?.ble.sendCommand(frame)
+        }
+
+        activityTransfer.onResetL1Channel = { [weak self] in
+            self?.ble.abortActivityL1Frame(reason: "L2 传输边界同步")
+        }
+
+        activityTransfer.onRealtimeStreamPauseChanged = { [weak self] paused in
+            self?.ble.setRealtimeStreamPausedForActivitySync(paused)
+        }
+
+        activityTransfer.onLog = { [weak self] dir, msg in
+            Task { @MainActor in self?.appendLog(dir, msg) }
+        }
+
+        activityTransfer.onSyncFinished = { [weak self] report in
+            Task { @MainActor in
+                guard let self else { return }
+                self.reprocessRawHealthArchive(announceToast: report.savedFiles > 0)
+            }
+        }
+
+        if !rawArchive.entries.isEmpty {
+            reprocessRawHealthArchive(announceToast: false)
+        }
+
+        appendLog(.info, "GlacierWatch 启动 · XiaomiBleProtocolV1 + 0053 无损健康档案栈已就绪")
         appendLog(.info, "骑行纯手表静默转向导航已默认开启（手机零弹窗 · 直推手表屏幕震动）")
     }
 
@@ -229,6 +278,9 @@ final class AppState: ObservableObject {
             dailySnapshot = snap
             healthDataSource = .watchBLELive
             lastSyncText = "手表实时 \(nowStr) · \(snap.todaySteps) 步 · 心率 \(snap.currentHeartRate)"
+
+        case .activityFileList(let subtype, let ids, let status, let isMalformed):
+            activityTransfer.handleFileListResponse(subtype: subtype, ids: ids, status: status, isMalformed: isMalformed)
 
         case .watchfaceList(let items):
             if let active = items.first(where: \.isActive) {
@@ -375,14 +427,24 @@ final class AppState: ObservableObject {
                 XiaomiWearProtocol.buildBatteryQuery(),
                 XiaomiWearProtocol.buildBasicDeviceStateQuery(),
                 XiaomiWearProtocol.buildDeviceInfoQuery(),
-                XiaomiWearProtocol.buildRealTimeStatsEnable(true),
-                XiaomiWearProtocol.buildActivityFetchToday(forceFull: true),
                 XiaomiWearProtocol.buildWatchfaceListQuery(),
                 XiaomiWearProtocol.buildAlarmsQuery(),
                 XiaomiWearProtocol.buildQuietModeQuery(),
                 XiaomiWearProtocol.buildCurrentTimeSync()
             ]
             ble.enqueueCommands(syncSuite)
+            // 统一由 BLE 实时流门控处理：0053 同步暂停期间绝不强行重开 (8,45)
+            ble.requestRealtimeStreamEnabled(true)
+
+            // 若已完成加密握手且当前无 0053 拉取任务，串联启动无损原始健康文件拉取
+            if ble.connectionPhase.isEncryptedReady && !activityTransfer.phase.isRunning {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 900_000_000)
+                    if self.ble.connectionPhase.isEncryptedReady && !self.activityTransfer.phase.isRunning {
+                        self.syncRawHealthFiles(silentIfDisconnected: true)
+                    }
+                }
+            }
         }
 
         #if !FREE_SIGN_NO_HEALTHKIT
@@ -994,6 +1056,196 @@ final class AppState: ObservableObject {
                 showToast("呼吸已完成（未授权健康写入）", icon: "wind")
             }
         }
+    }
+
+    // MARK: - 0053 Raw Health File Sync & Signal Refinement (Stage 1)
+
+    /// 触发 `0xFE95/0x0053` 无损拉取 K65 原始健康二进制文件（先暂停 (8,45) 实时流，绝不发 (8,5) 删表内数据）
+    func syncRawHealthFiles(silentIfDisconnected: Bool = false) {
+        guard ble.connectionPhase.isEncryptedReady else {
+            if !silentIfDisconnected {
+                showToast("请先连接 Redmi Watch 2 并完成加密握手", icon: "applewatch.radiowaves.left.and.right")
+            }
+            return
+        }
+        guard !activityTransfer.phase.isRunning else {
+            if !silentIfDisconnected {
+                showToast("原始健康文件正在拉取中…", icon: "arrow.down.circle")
+            }
+            return
+        }
+        activityTransfer.startSync(
+            archive: rawArchive,
+            deviceModel: ble.hardwareInfo.modelCode ?? "midr.watch.k65",
+            firmwareVersion: ble.hardwareInfo.firmwareVersion,
+            sessionGeneration: ble.activitySessionGeneration,
+            pauseRealtimeStream: true
+        )
+        if !silentIfDisconnected {
+            showToast("正在通过 0053 通道无损拉取原始健康文件…", icon: "waveform.path.ecg")
+        }
+    }
+
+    /// 对本地已归档的原始二进制文件在后台线程完成磁盘读取、SHA/CRC 校验、容错解析与精算（主线程零磁盘 I/O，取消可直达后台循环）
+    func reprocessRawHealthArchive(announceToast: Bool = false) {
+        guard !rawArchive.entries.isEmpty else {
+            if announceToast {
+                showToast("当前尚无已归档的原始健康文件", icon: "tray")
+            }
+            return
+        }
+
+        // R7 + R10 修复：主线程仅取纯内存候选描述符（零读盘），在后台先做实体 SHA/CRC 校验再选出最新完好副本并回写损坏诊断
+        let descriptors = rawArchive.makeProcessingDescriptors()
+        let mappingSnapshot = stageMapping
+        archiveReprocessTask?.cancel()
+        archiveReprocessTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let now = Date()
+            let batch = RawHealthArchive.loadVerifiedProcessingItems(from: descriptors, now: now)
+            guard !Task.isCancelled else { return }
+            let output = HealthSignalRefinementEngine.processArchiveSnapshot(
+                batch.items,
+                stageMapping: mappingSnapshot,
+                now: now
+            )
+            guard !Task.isCancelled else { return }
+            var mergedDiagnostics = batch.integrityFailureDiagnostics
+            for (k, v) in output.diagnosticUpdates {
+                mergedDiagnostics[k] = v
+            }
+            await MainActor.run {
+                guard let self else { return }
+                self.rawArchive.batchUpdateParseDiagnostics(mergedDiagnostics)
+                self.applyRefinedArchiveOutput(output, announceToast: announceToast)
+            }
+        }
+    }
+
+    private func applyRefinedArchiveOutput(
+        _ output: HealthSignalRefinementEngine.ArchiveProcessingOutput,
+        announceToast: Bool
+    ) {
+        let report = output.report
+        let refinedNight = output.sleepNight
+        let patch = output.dailyPatch
+        refinedWatchReport = report
+
+        let wasDemoPreview = (healthDataSource == .demoPreview)
+        var snap = dailySnapshot
+        // R6 修复：从演示预览切换到真机数据（含仅有睡眠夜报的情况）时，完整清除全部演示标量与数组，杜绝虚构心率/血氧/压力/HRV 残留！
+        if wasDemoPreview && (patch.hasAnyRealMetric || refinedNight != nil) {
+            snap.todaySteps = 0
+            snap.activeCalories = 0
+            snap.distanceKm = 0
+            snap.standHours = 0
+            snap.currentHeartRate = 0
+            snap.restingHeartRate = 0
+            snap.heartRateHistory = []
+            snap.latestSpO2 = 0
+            snap.minSpO2 = 0
+            snap.maxSpO2 = 0
+            snap.spo2History = []
+            snap.stress.averageStress = 0
+            snap.stress.gradeText = "--"
+            snap.stress.allDayBuckets = []
+            snap.stress.hrvSDNNMs = 0
+            snap.stress.hrvBaselineDeltaPercent = 0
+            snap.hasRealWatchHRV = false
+            snap.isHRVHealthKitEligible = false
+            snap.hrvHealthKitSDNNMs = nil
+            snap.watchHRVRMSSDMs = nil
+            snap.hrvMeasurementStart = nil
+            snap.hrvMeasurementEnd = nil
+            snap.hrvSourceFileIDHex = nil
+        }
+
+        if let steps = patch.todaySteps {
+            snap.todaySteps = wasDemoPreview ? steps : max(snap.todaySteps, steps)
+            snap.distanceKm = (Double(snap.todaySteps) * 0.00072 * 10.0).rounded() / 10.0
+        }
+        if let kcal = patch.activeCalories { snap.activeCalories = kcal }
+        if let stand = patch.standHours { snap.standHours = stand }
+        if let restHR = patch.restingHeartRate { snap.restingHeartRate = restHR }
+        if let curHR = patch.currentHeartRate { snap.currentHeartRate = curHR }
+        if let hrHist = patch.heartRateHistory, !hrHist.isEmpty { snap.heartRateHistory = hrHist }
+        if let spo2 = patch.latestSpO2 { snap.latestSpO2 = spo2 }
+        if let minS = patch.minSpO2 { snap.minSpO2 = minS }
+        if let maxS = patch.maxSpO2 { snap.maxSpO2 = maxS }
+        if let spo2Hist = patch.spo2History, !spo2Hist.isEmpty { snap.spo2History = spo2Hist }
+        if let avgStress = patch.averageStress {
+            snap.stress.averageStress = avgStress
+            snap.stress.gradeText = avgStress < 35 ? "轻松" : (avgStress < 55 ? "适中" : "偏高")
+        }
+        if let buckets = patch.stressBuckets, !buckets.isEmpty {
+            snap.stress.allDayBuckets = buckets
+        }
+
+        // R1 & R6 修复：同步或彻底清除 HRV 展示值与单窗 HealthKit 写入资格，杜绝旧 SDNN 数值残留
+        if patch.hrvIsFromRealRR, let sdnn = patch.hrvSDNNMs {
+            snap.stress.hrvSDNNMs = sdnn
+            snap.hasRealWatchHRV = true
+            snap.isHRVHealthKitEligible = patch.hrvIsHealthKitEligible
+            snap.hrvHealthKitSDNNMs = patch.hrvHealthKitSDNNMs
+            snap.watchHRVRMSSDMs = patch.hrvRMSSDMs
+            snap.hrvMeasurementStart = patch.hrvWindowStart
+            snap.hrvMeasurementEnd = patch.hrvWindowEnd
+            snap.hrvSourceFileIDHex = patch.hrvSourceFileIDHex
+            if let base = snap.baselineHRVMs, base > 0 {
+                snap.stress.hrvBaselineDeltaPercent = Int(((sdnn - base) / base * 100.0).rounded())
+            }
+        } else {
+            if healthDataSource == .watchBLELive || wasDemoPreview {
+                snap.stress.hrvSDNNMs = 0
+                snap.stress.hrvBaselineDeltaPercent = 0
+            }
+            snap.hasRealWatchHRV = false
+            snap.isHRVHealthKitEligible = false
+            snap.hrvHealthKitSDNNMs = nil
+            snap.watchHRVRMSSDMs = nil
+            snap.hrvMeasurementStart = nil
+            snap.hrvMeasurementEnd = nil
+            snap.hrvSourceFileIDHex = nil
+        }
+        dailySnapshot = snap
+
+        if let refinedNight {
+            if let first = sleepNights.first, first.title.contains("K65 原始精算") {
+                sleepNights[0] = refinedNight
+            } else {
+                sleepNights.insert(refinedNight, at: 0)
+            }
+        }
+
+        if patch.hasAnyRealMetric || refinedNight != nil {
+            healthDataSource = .watchBLELive
+            let nowStr = Self.shortTimeFormatter.string(from: Date())
+            lastSyncText = "原始精算 \(nowStr) · \(report.badgeSummary)"
+        }
+
+        appendLog(.info, "[精算引擎] 完整 \(report.parsedFileCount) / 部分 \(report.partialFileCount) / 未支持 \(report.unsupportedFileCount) / 异常 \(report.corruptedFileCount) · \(report.badgeSummary)")
+        if announceToast {
+            showToast("原始健康精算完成：\(report.badgeSummary)", icon: "waveform.path.ecg")
+        }
+    }
+
+    func copyAnonymizedRawArchiveToClipboard() {
+        let result = rawArchive.exportAnonymizedJSON(
+            deviceModel: ble.hardwareInfo.modelCode ?? "midr.watch.k65",
+            firmwareVersion: ble.hardwareInfo.firmwareVersion
+        )
+        // 仅写入本机剪贴板并设置 10 分钟过期，避免健康档案通过通用剪贴板同步到其他设备
+        UIPasteboard.general.setItems(
+            [[UTType.plainText.identifier: result.json]],
+            options: [
+                .localOnly: true,
+                .expirationDate: Date().addingTimeInterval(600)
+            ]
+        )
+        haptic(.light)
+        showToast(
+            "已复制白名单脱敏 JSON（导出 \(result.exportedItemCount)/\(result.totalEntries) 份 · 含原样 \(result.includedRawCount) 份 · 10分钟过期）",
+            icon: "lock.doc.fill"
+        )
     }
 
     // MARK: - Auth Key & Lab

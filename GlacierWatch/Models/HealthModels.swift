@@ -1,7 +1,7 @@
 import Foundation
 import HealthKit
 
-enum SleepStageKind: String, Codable, CaseIterable, Identifiable {
+enum SleepStageKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case awake
     case rem
     case core
@@ -53,7 +53,7 @@ enum SleepStageKind: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-struct SleepSegment: Identifiable, Codable, Equatable {
+struct SleepSegment: Identifiable, Codable, Equatable, Sendable {
     let id: UUID
     let stage: SleepStageKind
     let start: Date
@@ -81,13 +81,13 @@ struct SleepSegment: Identifiable, Codable, Equatable {
     }
 }
 
-struct RangeBucket: Identifiable, Codable, Equatable {
+struct RangeBucket: Identifiable, Codable, Equatable, Sendable {
     let id: Int
     let minVal: Double
     let maxVal: Double
 }
 
-struct SleepScoreBreakdown: Codable, Equatable {
+struct SleepScoreBreakdown: Codable, Equatable, Sendable {
     let totalScore: Int
     let gradeText: String
     let durationScore: Int
@@ -99,19 +99,28 @@ struct SleepScoreBreakdown: Codable, Equatable {
     let commentary: String
 }
 
-struct WeeklySleepBar: Identifiable, Codable, Equatable {
+struct WeeklySleepBar: Identifiable, Codable, Equatable, Sendable {
     let id: Int
     let weekdayLabel: String
     let hours: Double
 }
 
-struct SleepNightSummary: Identifiable, Codable, Equatable {
+struct UnstagedSleepInterval: Codable, Equatable, Sendable {
+    let start: Date
+    let end: Date
+
+    var durationMinutes: Int {
+        max(1, Int((end.timeIntervalSince(start) / 60.0).rounded()))
+    }
+}
+
+struct SleepNightSummary: Identifiable, Codable, Equatable, Sendable {
     let id: UUID
     let title: String
     let bedTime: Date
     let wakeTime: Date
     let scoreBreakdown: SleepScoreBreakdown
-    let avgSpO2: Int
+    let avgSpO2: Int?
     let avgBedtimeText: String
     let lastBedtimeText: String
     let segments: [SleepSegment]
@@ -119,6 +128,9 @@ struct SleepNightSummary: Identifiable, Codable, Equatable {
     let sleepHeartRateBuckets: [RangeBucket]
     let bedtimeConsistencyHours: [Double]
     let weeklyBars: [WeeklySleepBar]
+    /// 仅当原始睡眠文件只含起止时间/事件而无分期时记录未分期睡眠总时长与分段区间（绝不捏造浅睡分期）
+    var unstagedAsleepMinutes: Int? = nil
+    var unstagedIntervals: [UnstagedSleepInterval]? = nil
 
     var score: Int { scoreBreakdown.totalScore }
 
@@ -127,7 +139,10 @@ struct SleepNightSummary: Identifiable, Codable, Equatable {
     }
 
     var totalAsleepMinutes: Int {
-        minutes(for: .deep) + minutes(for: .core) + minutes(for: .rem)
+        if segments.isEmpty, let unstaged = unstagedAsleepMinutes {
+            return unstaged
+        }
+        return minutes(for: .deep) + minutes(for: .core) + minutes(for: .rem)
     }
 
     var formattedDuration: String {
@@ -334,6 +349,129 @@ struct DailyHealthSnapshot: Codable, Equatable {
     var baselineRestingHR: Double? = nil
     var baselineHRVMs: Double? = nil
     var hasRealBatteryTelemetry: Bool = false
+    /// 仅当原始睡眠文件实测包含 Type 1 RR 间期时为 true（表示来源真实，不等同于 HealthKit 写入资格）
+    var hasRealWatchHRV: Bool = false
+    /// 仅当引擎判定满足完整未截断文件 + 时间轴可信合格 RR 测量窗口（>=60 搏 / >=120s / 伪影率 <=25% / SDNN 5..300ms）时为 true
+    var isHRVHealthKitEligible: Bool = false
+    /// 专供 Apple Health 写入的单窗口同源 SDNN（直接取自该合格窗口，绝不与多窗口中位数混用）
+    var hrvHealthKitSDNNMs: Double? = nil
+    /// 应用内专用的夜间 RMSSD（脉搏间期估计，绝不写入 HealthKit SDNN 字段）
+    var watchHRVRMSSDMs: Double? = nil
+    /// 合格 HRV 测量窗口真实起止时间与来源 FileID（与 `hrvHealthKitSDNNMs` 严格同源）
+    var hrvMeasurementStart: Date? = nil
+    var hrvMeasurementEnd: Date? = nil
+    var hrvSourceFileIDHex: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case batteryPercent, estimatedDaysRemaining, currentHeartRate, restingHeartRate
+        case heartRateHistory, latestSpO2, minSpO2, maxSpO2, spo2History
+        case vo2Max, maximalMET, standHours, standGoal, todaySteps, stepGoal
+        case activeCalories, distanceKm, stress, latestWorkout
+        case realDaily7Loads, realChronic28Load, baselineRestingHR, baselineHRVMs
+        case hasRealBatteryTelemetry, hasRealWatchHRV, isHRVHealthKitEligible, hrvHealthKitSDNNMs
+        case watchHRVRMSSDMs, hrvMeasurementStart, hrvMeasurementEnd, hrvSourceFileIDHex
+    }
+
+    init(
+        batteryPercent: Int,
+        estimatedDaysRemaining: Int,
+        currentHeartRate: Int,
+        restingHeartRate: Int,
+        heartRateHistory: [Int],
+        latestSpO2: Int,
+        minSpO2: Int,
+        maxSpO2: Int,
+        spo2History: [Int],
+        vo2Max: Double,
+        maximalMET: Double,
+        standHours: Int,
+        standGoal: Int,
+        todaySteps: Int,
+        stepGoal: Int,
+        activeCalories: Int,
+        distanceKm: Double,
+        stress: StressHRVSummary,
+        latestWorkout: WorkoutSummary,
+        realDaily7Loads: [Double]? = nil,
+        realChronic28Load: Double? = nil,
+        baselineRestingHR: Double? = nil,
+        baselineHRVMs: Double? = nil,
+        hasRealBatteryTelemetry: Bool = false,
+        hasRealWatchHRV: Bool = false,
+        isHRVHealthKitEligible: Bool = false,
+        hrvHealthKitSDNNMs: Double? = nil,
+        watchHRVRMSSDMs: Double? = nil,
+        hrvMeasurementStart: Date? = nil,
+        hrvMeasurementEnd: Date? = nil,
+        hrvSourceFileIDHex: String? = nil
+    ) {
+        self.batteryPercent = batteryPercent
+        self.estimatedDaysRemaining = estimatedDaysRemaining
+        self.currentHeartRate = currentHeartRate
+        self.restingHeartRate = restingHeartRate
+        self.heartRateHistory = heartRateHistory
+        self.latestSpO2 = latestSpO2
+        self.minSpO2 = minSpO2
+        self.maxSpO2 = maxSpO2
+        self.spo2History = spo2History
+        self.vo2Max = vo2Max
+        self.maximalMET = maximalMET
+        self.standHours = standHours
+        self.standGoal = standGoal
+        self.todaySteps = todaySteps
+        self.stepGoal = stepGoal
+        self.activeCalories = activeCalories
+        self.distanceKm = distanceKm
+        self.stress = stress
+        self.latestWorkout = latestWorkout
+        self.realDaily7Loads = realDaily7Loads
+        self.realChronic28Load = realChronic28Load
+        self.baselineRestingHR = baselineRestingHR
+        self.baselineHRVMs = baselineHRVMs
+        self.hasRealBatteryTelemetry = hasRealBatteryTelemetry
+        self.hasRealWatchHRV = hasRealWatchHRV
+        self.isHRVHealthKitEligible = isHRVHealthKitEligible
+        self.hrvHealthKitSDNNMs = hrvHealthKitSDNNMs
+        self.watchHRVRMSSDMs = watchHRVRMSSDMs
+        self.hrvMeasurementStart = hrvMeasurementStart
+        self.hrvMeasurementEnd = hrvMeasurementEnd
+        self.hrvSourceFileIDHex = hrvSourceFileIDHex
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        batteryPercent = try c.decode(Int.self, forKey: .batteryPercent)
+        estimatedDaysRemaining = try c.decode(Int.self, forKey: .estimatedDaysRemaining)
+        currentHeartRate = try c.decode(Int.self, forKey: .currentHeartRate)
+        restingHeartRate = try c.decode(Int.self, forKey: .restingHeartRate)
+        heartRateHistory = try c.decode([Int].self, forKey: .heartRateHistory)
+        latestSpO2 = try c.decode(Int.self, forKey: .latestSpO2)
+        minSpO2 = try c.decode(Int.self, forKey: .minSpO2)
+        maxSpO2 = try c.decode(Int.self, forKey: .maxSpO2)
+        spo2History = try c.decode([Int].self, forKey: .spo2History)
+        vo2Max = try c.decode(Double.self, forKey: .vo2Max)
+        maximalMET = try c.decode(Double.self, forKey: .maximalMET)
+        standHours = try c.decode(Int.self, forKey: .standHours)
+        standGoal = try c.decode(Int.self, forKey: .standGoal)
+        todaySteps = try c.decode(Int.self, forKey: .todaySteps)
+        stepGoal = try c.decode(Int.self, forKey: .stepGoal)
+        activeCalories = try c.decode(Int.self, forKey: .activeCalories)
+        distanceKm = try c.decode(Double.self, forKey: .distanceKm)
+        stress = try c.decode(StressHRVSummary.self, forKey: .stress)
+        latestWorkout = try c.decode(WorkoutSummary.self, forKey: .latestWorkout)
+        realDaily7Loads = try c.decodeIfPresent([Double].self, forKey: .realDaily7Loads)
+        realChronic28Load = try c.decodeIfPresent(Double.self, forKey: .realChronic28Load)
+        baselineRestingHR = try c.decodeIfPresent(Double.self, forKey: .baselineRestingHR)
+        baselineHRVMs = try c.decodeIfPresent(Double.self, forKey: .baselineHRVMs)
+        hasRealBatteryTelemetry = try c.decodeIfPresent(Bool.self, forKey: .hasRealBatteryTelemetry) ?? false
+        hasRealWatchHRV = try c.decodeIfPresent(Bool.self, forKey: .hasRealWatchHRV) ?? false
+        isHRVHealthKitEligible = try c.decodeIfPresent(Bool.self, forKey: .isHRVHealthKitEligible) ?? false
+        hrvHealthKitSDNNMs = try c.decodeIfPresent(Double.self, forKey: .hrvHealthKitSDNNMs)
+        watchHRVRMSSDMs = try c.decodeIfPresent(Double.self, forKey: .watchHRVRMSSDMs)
+        hrvMeasurementStart = try c.decodeIfPresent(Date.self, forKey: .hrvMeasurementStart)
+        hrvMeasurementEnd = try c.decodeIfPresent(Date.self, forKey: .hrvMeasurementEnd)
+        hrvSourceFileIDHex = try c.decodeIfPresent(String.self, forKey: .hrvSourceFileIDHex)
+    }
 
     var stepProgress: Double { min(1.0, Double(todaySteps) / Double(max(1, stepGoal))) }
 

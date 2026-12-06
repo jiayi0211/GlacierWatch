@@ -11,6 +11,88 @@ struct ProtocolLabSheet: View {
         NavigationView {
             List {
                 Section(
+                    header: Text("0053 原始健康档案与精算诊断（阶段 1）"),
+                    footer: Text("说明：无损拉取 K65 原始二进制文件并先于解析落盘，绝不发送 (8,5) 删表指令。导出包严格剔除 AuthKey / Token / SN，仅含文件版本号、解析状态与原始样本。")
+                ) {
+                    HStack {
+                        Text("通道状态")
+                            .font(.system(size: 13))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Text(app.activityTransfer.phase.statusText)
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundColor(app.activityTransfer.phase.isRunning ? GlacierTheme.accentBlue : .primary)
+                            .multilineTextAlignment(.trailing)
+                    }
+
+                    Button {
+                        app.syncRawHealthFiles()
+                    } label: {
+                        Label("无损拉取原始健康文件 (8,1→8,2→8,3)", systemImage: "arrow.down.doc.fill")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(GlacierTheme.deepBlue)
+                    }
+                    .disabled(app.activityTransfer.phase.isRunning)
+
+                    Button {
+                        app.reprocessRawHealthArchive(announceToast: true)
+                    } label: {
+                        Label("离线重算血氧 / HRV / 睡眠引擎", systemImage: "waveform.path.ecg")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(GlacierTheme.mint)
+                    }
+                    .disabled(app.rawArchive.entries.isEmpty)
+
+                    Button {
+                        app.copyAnonymizedRawArchiveToClipboard()
+                    } label: {
+                        Label("一键脱敏导出档案 JSON（共 \(app.rawArchive.entries.count) 份）", systemImage: "square.and.arrow.up")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(GlacierTheme.appleIndigo)
+                    }
+                    .disabled(app.rawArchive.entries.isEmpty)
+
+                    if let report = app.refinedWatchReport {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("精算诊断：完整 \(report.parsedFileCount) · 部分 \(report.partialFileCount) · 未支持 \(report.unsupportedFileCount) · 损坏 \(report.corruptedFileCount)")
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            Text("血氧：\(report.oxygen.resolutionNote)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.secondary)
+                            Text("HRV：\(report.hrv.note)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.secondary)
+                            if let sleep = report.sleepFusion {
+                                Text("睡眠：\(sleep.confidence.rawValue) · \(sleep.note)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    if !app.rawArchive.entries.isEmpty {
+                        ForEach(app.rawArchive.entries.prefix(20)) { entry in
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text(entry.humanLabel)
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Spacer()
+                                    Text("\(entry.byteCount)B · \(entry.parseDiagnostic.status.rawValue)")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundColor(entry.parseDiagnostic.status == .success ? GlacierTheme.okGreen : (entry.parseDiagnostic.status == .corrupted ? .red : .orange))
+                                }
+                                Text("\(entry.fileIDHex) · \(entry.parseDiagnostic.summary)")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(2)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
+                Section(
                     header: Text("T-01 睡眠分期枚举动态映射表"),
                     footer: Text("说明：K65 固件仅打印 sleep_stage:%d，表内原始数值尚未经真机样本实证。拿到 T-01 样本对齐云端后，可在此直接修正整数映射并勾选“已真机校验”，无需重新编译。")
                 ) {

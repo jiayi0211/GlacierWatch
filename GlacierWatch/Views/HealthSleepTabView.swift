@@ -336,16 +336,28 @@ struct HealthSleepTabView: View {
                 }
 
                 HStack(alignment: .firstTextBaseline) {
-                    Text("\(Int(s.hrvSDNNMs.rounded()))")
+                    Text(s.hrvSDNNMs > 0 ? "\(Int(s.hrvSDNNMs.rounded()))" : "--")
                         .font(.system(size: 32, weight: .light))
                         .monospacedDigit()
                     Text("ms")
                         .font(.footnote)
                         .foregroundColor(.secondary)
+                    if let rmssd = app.dailySnapshot.watchHRVRMSSDMs {
+                        Text("· RMSSD \(Int(rmssd.rounded())) ms")
+                            .font(.caption.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundColor(GlacierTheme.opticalBlue)
+                    }
                     Spacer()
-                    Text("个人常态 52–74 ms")
+                    Text(app.dailySnapshot.isHRVHealthKitEligible ? "实测 RR · 合格窗" : (app.dailySnapshot.hasRealWatchHRV ? "实测 RR · 仅参考" : "暂无实测 RR"))
                         .font(.caption)
                         .monospacedDigit()
+                        .foregroundColor(.secondary)
+                }
+
+                if let report = app.refinedWatchReport, !report.hrv.isAvailable {
+                    Text(report.hrv.note)
+                        .font(.caption2)
                         .foregroundColor(.secondary)
                 }
 
@@ -515,9 +527,25 @@ struct HealthSleepTabView: View {
                         .foregroundColor(GlacierTheme.opticalBlue)
                 }
 
-                vitalSpecRow(title: "静息心率", sub: "实时 \(snap.currentHeartRate) bpm · 预警 \(app.settings.highHeartRateAlertBPM) bpm", value: "\(snap.restingHeartRate) bpm")
+                vitalSpecRow(
+                    title: "静息心率",
+                    sub: "实时 \(snap.currentHeartRate > 0 ? "\(snap.currentHeartRate) bpm" : "--") · 预警 \(app.settings.highHeartRateAlertBPM) bpm",
+                    value: snap.restingHeartRate > 0 ? "\(snap.restingHeartRate) bpm" : "--"
+                )
                 Divider().opacity(0.40)
-                vitalSpecRow(title: "夜间血氧 SpO₂", sub: "区间 \(snap.minSpO2)%–\(snap.maxSpO2)%", value: "\(snap.latestSpO2)%")
+                vitalSpecRow(
+                    title: "夜间血氧 SpO₂",
+                    sub: {
+                        if let ox = app.refinedWatchReport?.oxygen, ox.hasValidData {
+                            if let odi3 = ox.odi3PerHour {
+                                return String(format: "区间 %d%%–%d%% · 实验ODI-3%% %.1f/h · 去噪 %d 点", snap.minSpO2, snap.maxSpO2, odi3, ox.artifactCount)
+                            }
+                            return "区间 \(snap.minSpO2)%–\(snap.maxSpO2)% · 低分辨率低氧片段 \(ox.lowResDesaturationEpisodes) 次 · 去噪 \(ox.artifactCount) 点"
+                        }
+                        return snap.minSpO2 > 0 && snap.maxSpO2 > 0 ? "区间 \(snap.minSpO2)%–\(snap.maxSpO2)%" : "暂无有效血氧记录"
+                    }(),
+                    value: snap.latestSpO2 > 0 ? "\(snap.latestSpO2)%" : "--"
+                )
                 Divider().opacity(0.40)
                 vitalSpecRow(title: "睡眠呼吸频率", sub: "区间 \(app.activeSleepNight.respMin)–\(app.activeSleepNight.respMax) 次/分", value: String(format: "%.1f 次/分", app.activeSleepNight.averageRespRate))
                 Divider().opacity(0.40)

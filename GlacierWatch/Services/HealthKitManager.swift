@@ -119,6 +119,40 @@ final class HealthKitManager: ObservableObject {
                 metadata: meta
             ))
         }
+        // R5 修复：未分期睡眠按多段区间逐一写入 asleepUnspecified（保留中间清醒间隔，绝不捏造浅睡分期）
+        if samples.isEmpty {
+            let intervals: [UnstagedSleepInterval]
+            if let customIntervals = night.unstagedIntervals, !customIntervals.isEmpty {
+                intervals = customIntervals
+            } else if (night.unstagedAsleepMinutes ?? 0) > 0, night.wakeTime > night.bedTime {
+                intervals = [UnstagedSleepInterval(start: night.bedTime, end: night.wakeTime)]
+            } else {
+                intervals = []
+            }
+            let val: Int
+            if #available(iOS 16.0, *) {
+                val = HKCategoryValueSleepAnalysis.asleepUnspecified.rawValue
+            } else {
+                val = HKCategoryValueSleepAnalysis.asleep.rawValue
+            }
+            for iv in intervals where iv.end > iv.start {
+                let startMin = Int(iv.start.timeIntervalSince1970 / 60)
+                let syncID = "glacierwatch.sleep.\(startMin).unspecified"
+                let meta: [String: Any] = [
+                    HKMetadataKeyExternalUUID: syncID,
+                    HKMetadataKeySyncIdentifier: syncID,
+                    HKMetadataKeySyncVersion: syncVer
+                ]
+                samples.append(HKCategorySample(
+                    type: sleepType,
+                    value: val,
+                    start: iv.start,
+                    end: iv.end,
+                    metadata: meta
+                ))
+            }
+        }
+        guard !samples.isEmpty else { return 0 }
         try await saveObjects(samples)
         await MainActor.run {
             self.lastCommittedAt = Date()
@@ -244,13 +278,21 @@ final class HealthKitManager: ObservableObject {
             ))
         }
 
-        if let hrvType = HKObjectType.quantityType(forIdentifier: .heartRateVariabilitySDNN) {
-            let sid = "glacierwatch.hrv.\(dayKey)"
+        // R1 (P0-2) 严格科学红线：仅当引擎签发 `isHRVHealthKitEligible` 且提供同源单窗口 `hrvHealthKitSDNNMs` + 起止时间时才写入 Apple 健康，
+        // 绝不把多窗口中位数写成单个窗口的测量值！
+        if snapshot.isHRVHealthKitEligible,
+           let hkSDNN = snapshot.hrvHealthKitSDNNMs,
+           let hrvStart = snapshot.hrvMeasurementStart,
+           let hrvEnd = snapshot.hrvMeasurementEnd,
+           hrvEnd > hrvStart,
+           let hrvType = HKObjectType.quantityType(forIdentifier: .heartRateVariabilitySDNN) {
+            let winKey = Int(hrvStart.timeIntervalSince1970 / 60)
+            let sid = "glacierwatch.hrv.\(snapshot.hrvSourceFileIDHex ?? "\(dayKey)").\(winKey)"
             quantitySamples.append(HKQuantitySample(
                 type: hrvType,
-                quantity: HKQuantity(unit: HKUnit.secondUnit(with: .milli), doubleValue: snapshot.stress.hrvSDNNMs),
-                start: night.bedTime,
-                end: night.wakeTime,
+                quantity: HKQuantity(unit: HKUnit.secondUnit(with: .milli), doubleValue: hkSDNN),
+                start: hrvStart,
+                end: hrvEnd,
                 metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
             ))
         }
