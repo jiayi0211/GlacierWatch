@@ -32,12 +32,13 @@ final class AppState: ObservableObject {
 
     @Published var isSyncingBLE: Bool = false
     @Published var isSyncingHealthKit: Bool = false
-    @Published var isReadingHealthKit: Bool = false
     @Published var isFindingWatch: Bool = false
     @Published var healthDataSource: HealthDataSource = .emptyWaitingSync
     @Published var sleepSyncStatus: SleepSyncStatus = .idle
     /// 独立记录最近一次 0053 传输失败/中止原因（绝不因离线重算或跨午夜自动重算被抹除！）
     @Published var lastTransferFailureReason: String? = nil
+    /// 最近一次 0053 清单发现的文件类型明细（便于在无睡眠卡片时直接诊断手表返回了哪些原始文件）
+    @Published var lastTransferDiscoveredSummary: String? = nil
     @Published var lastSyncText: String = "点击「一键同步手表」拉取真机数据"
     @Published var logs: [BLELogEntry] = []
     @Published var refinedWatchReport: HealthSignalRefinementEngine.RefinedWatchReport? = nil
@@ -275,6 +276,9 @@ final class AppState: ObservableObject {
                     announceToast: report.savedFiles > 0,
                     transferReport: report
                 )
+                if !report.isPartialFailure {
+                    await self.autoUploadWatchDataToAppleHealthIfAuthorized()
+                }
                 // R2-07 修复：仅当存在更新代际的 pending（绝非本次刚失败的同一代际）时才推进补评估，彻底杜绝失败自循环！
                 if let nextPending = self.pendingAutoSyncGeneration, nextPending != report.sessionGeneration {
                     self.retryPendingAutoSyncIfNeeded()
@@ -454,15 +458,15 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 当前选中的睡眠记录（无真实睡眠数据时诚实返回 nil，绝不回退演示假数据！）
+    /// 当前选中的手表睡眠记录（严格仅显示手表直拉数据，绝不回读 Apple 健康或回退演示假数据！）
     var activeSleepNight: SleepNightSummary? {
+        let watchOnly = sleepNights.filter { $0.source == .watchOriginal || $0.source == .watchRefined }
         if let selectedID = selectedSleepNightID,
-           let selected = sleepNights.first(where: { $0.id == selectedID }) {
+           let selected = watchOnly.first(where: { $0.id == selectedID }) {
             return selected
         }
-        return sleepNights.first(where: { !$0.isNap && ($0.source == .watchOriginal || $0.source == .watchRefined) })
-            ?? sleepNights.first(where: { !$0.isNap })
-            ?? sleepNights.first
+        return watchOnly.first(where: { !$0.isNap })
+            ?? watchOnly.first
     }
 
     func selectSleepNight(_ night: SleepNightSummary) {
@@ -649,6 +653,9 @@ final class AppState: ObservableObject {
                     transferReport: report,
                     transferWasAborted: false
                 )
+                if !report.isPartialFailure {
+                    await self.autoUploadWatchDataToAppleHealthIfAuthorized()
+                }
             } else {
                 self.lastTransferFailureReason = "自动 0053 同步被中断或断开"
                 self.sleepSyncStatus = .failed(reason: "自动 0053 同步被中断或断开")
@@ -777,11 +784,11 @@ final class AppState: ObservableObject {
             }
         }
 
-        #if !FREE_SIGN_NO_HEALTHKIT
-        if healthKit.isAuthorized {
-            await refreshFromAppleHealth(silent: true)
+        // 严格单向数据流：界面仅显示手表读取数据；仅当本次 0053 同步完整无部分失败且会话仍加密就绪时自动单向上传至 Apple 健康
+        if encryptedReady && ble.connectionPhase.isEncryptedReady && channelReady && !transferWasAborted,
+           let tr = transferReport, !tr.isPartialFailure {
+            await autoUploadWatchDataToAppleHealthIfAuthorized()
         }
-        #endif
 
         // P1-12 修复：完成前重新核验会话连通性、传输中止及部分失败，绝不用旧缓存掩盖本次失败！
         let nowStr = Self.shortTimeFormatter.string(from: Date())
@@ -830,9 +837,6 @@ final class AppState: ObservableObject {
             showToast("手表加密握手超时，请靠近手表或关闭小米运动健康后重试", icon: "dot.radiowaves.left.and.right")
         } else if !hasKey {
             showToast("请先点右上角「蓝牙配对」填入 32 位 Auth Key", icon: "key.fill")
-        } else if healthDataSource == .appleHealthHistory {
-            lastSyncText = "已刷新健康 \(nowStr) · 等待连接手表"
-            showToast("已刷新本地健康记录（手表未在蓝牙连接范围）", icon: "arrow.triangle.2.circlepath")
         } else {
             showToast("未检测到已连手表，请点右上角「蓝牙配对」连接 Redmi Watch 2", icon: "applewatch.radiowaves.left.and.right")
         }
@@ -1261,151 +1265,32 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - HealthKit (Zero Secondary Confirmation)
+    // MARK: - HealthKit (One-Way Upload: Watch -> GlacierWatch -> Apple Health)
 
     func syncFullHealthToHealthKit() {
         guard !isSyncingHealthKit else { return }
         commitHealthBundleNow()
     }
 
-    func refreshFromAppleHealth(silent: Bool = false) async {
-        guard !isReadingHealthKit else { return }
-        isReadingHealthKit = true
-        defer { isReadingHealthKit = false }
-
+    /// 手表同步完成后，若已获 Apple 健康写权限，自动将手表数据单向上传至 Apple 健康（绝不反向回读！）
+    private func autoUploadWatchDataToAppleHealthIfAuthorized() async {
+        #if !FREE_SIGN_NO_HEALTHKIT
+        guard healthKit.isAuthorized, hasRealWatchHealthData, !isSyncingHealthKit else { return }
+        isSyncingHealthKit = true
+        defer { isSyncingHealthKit = false }
+        let watchNights = sleepNights.filter { $0.source == .watchOriginal || $0.source == .watchRefined }
         do {
-            let history = try await healthKit.fetchRealHealthHistory()
-            applyHealthKitHistory(history)
-            let nowStr = Self.shortTimeFormatter.string(from: Date())
-            if history.matchedMetricsCount > 0 {
-                if healthDataSource == .emptyWaitingSync || healthDataSource == .demoPreview {
-                    healthDataSource = .appleHealthHistory
-                    lastSyncText = "健康历史 \(nowStr) · 命中 \(history.matchedMetricsCount) 项"
-                }
-                appendLog(.rx, "Apple 健康历史回读成功：命中 \(history.matchedMetricsCount) 项真实记录")
-                if !silent {
-                    showToast("已读取 Apple 健康 \(history.matchedMetricsCount) 项真实数据", icon: "heart.text.square.fill")
-                }
-            } else {
-                appendLog(.info, "Apple 健康授权成功，近期暂无历史样本")
-                if !silent {
-                    showToast("HealthKit 权限已通过，当前暂无历史样本", icon: "checkmark.shield.fill")
-                }
-            }
+            let summary = try await healthKit.saveFullDailyBundle(
+                night: activeSleepNight,
+                extraNights: watchNights,
+                snapshot: dailySnapshot,
+                isLiveWatchData: hasRealWatchHealthData
+            )
+            appendLog(.rx, "[HealthKit单向上传] \(summary)")
         } catch {
-            appendLog(.warn, "Apple 健康回读未完成：\(error.localizedDescription)")
-            if !silent {
-                showToast("读取未完成：\(error.localizedDescription)", icon: "exclamationmark.triangle.fill")
-            }
+            appendLog(.warn, "[HealthKit自动上传未完成] \(error.localizedDescription)")
         }
-    }
-
-    func triggerAppleHealthRead() {
-        haptic(.medium)
-        Task {
-            await refreshFromAppleHealth(silent: false)
-        }
-    }
-
-    private func applyHealthKitHistory(_ h: HealthKitHistoryBundle) {
-        var snap = dailySnapshot
-        _ = snap.rollOverDayIfNeeded()
-        var appliedAnyHK = false
-
-        // P0-1 & P0-4 修复：按每个字段独立的手表来源标记补缺（不依赖全局 flag 或 ==0，且绝不覆写手表真机 0 值！）
-        if !snap.hasRealSteps, let steps = h.todaySteps {
-            snap.todaySteps = steps
-            appliedAnyHK = true
-        }
-        if !snap.hasWatchCalories, let kcal = h.todayActiveCalories {
-            snap.activeCalories = kcal
-            appliedAnyHK = true
-        }
-        if !snap.hasRealDistance, let dist = h.todayDistanceKm {
-            snap.distanceKm = dist
-            appliedAnyHK = true
-        }
-        if !snap.hasRealHeartRate, let hr = h.latestHeartRate {
-            snap.currentHeartRate = hr
-            appliedAnyHK = true
-        }
-        if !snap.hasRealHeartRate && !h.recentHeartRates.isEmpty {
-            snap.heartRateHistory = h.recentHeartRates
-            appliedAnyHK = true
-        }
-        if !snap.hasWatchRestingHR, let rhr = h.latestRestingHR {
-            snap.restingHeartRate = rhr
-            appliedAnyHK = true
-        }
-        if let baseRHR = h.baseline28RestingHR { snap.baselineRestingHR = baseRHR }
-        if !snap.hasRealSpO2, let spo2 = h.latestSpO2 {
-            snap.latestSpO2 = spo2
-            if let minS = h.minSpO2 { snap.minSpO2 = minS }
-            if let maxS = h.maxSpO2 { snap.maxSpO2 = maxS }
-            appliedAnyHK = true
-        }
-        if !snap.hasRealWatchHRV, let hrv = h.latestHRVMs {
-            snap.stress.hrvSDNNMs = hrv
-            appliedAnyHK = true
-            if let baseHRV = h.baseline28HRVMs, baseHRV > 1 {
-                snap.baselineHRVMs = baseHRV
-                snap.stress.hrvBaselineDeltaPercent = Int(((hrv - baseHRV) / baseHRV * 100.0).rounded())
-            }
-        } else if let baseHRV = h.baseline28HRVMs, baseHRV > 1 {
-            snap.baselineHRVMs = baseHRV
-            if snap.hasRealWatchHRV && snap.stress.hrvSDNNMs > 0 {
-                snap.stress.hrvBaselineDeltaPercent = Int(((snap.stress.hrvSDNNMs - baseHRV) / baseHRV * 100.0).rounded())
-            }
-        }
-        if let vo2 = h.latestVO2Max {
-            snap.vo2Max = vo2
-            snap.maximalMET = (vo2 / 3.5 * 10.0).rounded() / 10.0
-            appliedAnyHK = true
-        }
-        if h.daily7ActiveLoads.count == 7 {
-            snap.realDaily7Loads = h.daily7ActiveLoads
-            appliedAnyHK = true
-        }
-        if let c28 = h.chronic28ActiveLoad {
-            snap.realChronic28Load = c28
-            appliedAnyHK = true
-        }
-        if let workout = h.latestWorkout {
-            snap.latestWorkout = workout
-            snap.hasRealWorkout = true
-            appliedAnyHK = true
-        }
-        if appliedAnyHK {
-            snap.hasAnyHealthKitMetric = true
-        }
-        dailySnapshot = snap
-
-        // P0-04 修复：绝不用 Apple 健康睡眠无条件覆盖手表睡眠；仅在不与已有手表睡眠重叠时合并补充
-        if let realNight = h.sleepNight {
-            let overlapsWatch = sleepNights.contains { existing in
-                (existing.source == .watchOriginal || existing.source == .watchRefined)
-                    && HealthSignalRefinementEngine.areSameSleepSession(
-                        bedA: existing.bedTime.timeIntervalSince1970,
-                        wakeA: existing.wakeTime.timeIntervalSince1970,
-                        bedB: realNight.bedTime.timeIntervalSince1970,
-                        wakeB: realNight.wakeTime.timeIntervalSince1970
-                    )
-            }
-            if !overlapsWatch {
-                var merged = sleepNights.filter { existing in
-                    !(existing.source == .appleHealth && HealthSignalRefinementEngine.areSameSleepSession(
-                        bedA: existing.bedTime.timeIntervalSince1970,
-                        wakeA: existing.wakeTime.timeIntervalSince1970,
-                        bedB: realNight.bedTime.timeIntervalSince1970,
-                        wakeB: realNight.wakeTime.timeIntervalSince1970
-                    ))
-                }
-                merged.append(realNight)
-                merged.sort { $0.wakeTime > $1.wakeTime }
-                sleepNights = merged
-            }
-        }
-        persistHealthCache()
+        #endif
     }
 
     func testHealthKitAuthorizationOnly() {
@@ -1416,7 +1301,8 @@ final class AppState: ObservableObject {
             defer { self.isSyncingHealthKit = false }
             let ok = await healthKit.requestAuthorization()
             if ok {
-                await refreshFromAppleHealth(silent: false)
+                appendLog(.rx, "Apple 健康单向写入权限已通过")
+                showToast("Apple 健康已授权，将单向上传手表数据", icon: "heart.fill")
             } else {
                 appendLog(.warn, "HealthKit 授权未通过：\(healthKit.statusText)")
                 showToast("HealthKit 授权失败，请检查签名权限", icon: "exclamationmark.triangle.fill")
@@ -1430,13 +1316,15 @@ final class AppState: ObservableObject {
         isSyncingHealthKit = true
         Task {
             defer { self.isSyncingHealthKit = false }
+            let watchNights = sleepNights.filter { $0.source == .watchOriginal || $0.source == .watchRefined }
             do {
                 let summary = try await healthKit.saveFullDailyBundle(
                     night: activeSleepNight,
+                    extraNights: watchNights,
                     snapshot: dailySnapshot,
                     isLiveWatchData: hasRealWatchHealthData
                 )
-                appendLog(.rx, "HealthKit 全量提交成功: \(summary)")
+                appendLog(.rx, "HealthKit 单向上传成功: \(summary)")
                 showToast(summary, icon: "heart.fill")
             } catch {
                 #if FREE_SIGN_NO_HEALTHKIT
@@ -1538,6 +1426,10 @@ final class AppState: ObservableObject {
         transferReport: XiaomiActivityTransferCoordinator.SyncReport? = nil,
         transferWasAborted: Bool = false
     ) async {
+        if let tr = transferReport {
+            let breakdown = XiaomiActivityTransferCoordinator.summarizeDiscoveredFileIDs(tr.discoveredFileIDs)
+            lastTransferDiscoveredSummary = "0053 清单共 \(tr.discoveredCount) 份：\(breakdown)"
+        }
         guard !rawArchive.entries.isEmpty else {
             if transferWasAborted {
                 sleepSyncStatus = .failed(reason: "手表 0053 同步被中断或断开")
@@ -1545,8 +1437,9 @@ final class AppState: ObservableObject {
                 if tr.isPartialFailure {
                     sleepSyncStatus = .failed(reason: "手表 0053 文件同步异常（列表失败 \(tr.listFailures) / 未取得 \(tr.skippedOrFailedFiles.count) / 落盘失败 \(tr.storageFailures)）")
                 } else {
+                    let breakdown = XiaomiActivityTransferCoordinator.summarizeDiscoveredFileIDs(tr.discoveredFileIDs)
                     sleepSyncStatus = .noSleepFilesOnWatch(
-                        hint: "本次从手表发现 \(tr.discoveredCount) 份文件，其中暂无可归档的睡眠记录。若刚使用小米运动健康同步过，手表可能已清空已读睡眠缓存。"
+                        hint: "本次从手表发现 \(tr.discoveredCount) 份文件（\(breakdown)），暂无睡眠记录。若刚使用小米运动健康同步过，手表可能已清空已上传缓存。"
                     )
                 }
             }
@@ -1760,11 +1653,11 @@ final class AppState: ObservableObject {
         }
         dailySnapshot = snap
 
-        // 6) R2-09 修复：按会话标识/重叠无损合并，保留未被本次重建替代的历史手表记录与非重叠 Apple 健康记录，绝不全量抹除已有手表历史！
+        // 6) 严格仅保留手表直拉睡眠历史（绝不混入或保留 Apple 健康回读记录），按会话标识/重叠无损合并
         if !watchNights.isEmpty {
             let previousSelectedKey = sleepNights.first(where: { $0.id == selectedSleepNightID })?.stableSessionKey
             let preservedExisting = sleepNights.filter { existing in
-                guard existing.source != .demoPreview else { return false }
+                guard existing.source == .watchOriginal || existing.source == .watchRefined else { return false }
                 return !watchNights.contains { w in
                     (!existing.stableSessionKey.isEmpty && existing.stableSessionKey == w.stableSessionKey)
                         || HealthSignalRefinementEngine.areSameSleepSession(
@@ -1787,9 +1680,13 @@ final class AppState: ObservableObject {
             } else {
                 selectedSleepNightID = nil
             }
+        } else {
+            // 清除历史可能残留的 .appleHealth / .demoPreview 条目，仅保留纯手表睡眠
+            sleepNights = sleepNights.filter { $0.source == .watchOriginal || $0.source == .watchRefined }
         }
 
         // 7) R2-08 修复：严格分离最近一次传输结果与归档解析状态，跨午夜离线重算绝不抹除已记录的传输失败！
+        let unsupportedVersionsToShow = Array(Set(report.unsupportedSleepVersions + report.unsupportedActivityLabels)).sorted()
         if transferWasAborted {
             lastTransferFailureReason = "本次 0053 文件同步被中断或断开"
             sleepSyncStatus = .failed(reason: "本次 0053 文件同步被中断或断开（当前仍保留此前已归档数据）")
@@ -1805,8 +1702,8 @@ final class AppState: ObservableObject {
                 if !watchNights.isEmpty {
                     let latestLabel = activeSleepNight?.formattedDuration ?? watchNights[0].formattedDuration
                     sleepSyncStatus = .synced(nightCount: sleepNights.count, latestLabel: latestLabel)
-                } else if !report.unsupportedSleepVersions.isEmpty {
-                    sleepSyncStatus = .unsupportedFormat(versions: report.unsupportedSleepVersions)
+                } else if !unsupportedVersionsToShow.isEmpty {
+                    sleepSyncStatus = .unsupportedFormat(versions: unsupportedVersionsToShow)
                 } else if report.parsedFileCount > 0 || report.partialFileCount > 0 {
                     sleepSyncStatus = .noSleepFilesOnWatch(
                         hint: "已解析 \(report.parsedFileCount + report.partialFileCount) 份手表文件，但未包含睡眠记录。提示：若「小米运动健康」刚同步过，手表可能已清空已上传睡眠缓存。"
@@ -1818,8 +1715,8 @@ final class AppState: ObservableObject {
             if !watchNights.isEmpty {
                 let latestLabel = activeSleepNight?.formattedDuration ?? watchNights[0].formattedDuration
                 sleepSyncStatus = .synced(nightCount: sleepNights.count, latestLabel: latestLabel)
-            } else if !report.unsupportedSleepVersions.isEmpty {
-                sleepSyncStatus = .unsupportedFormat(versions: report.unsupportedSleepVersions)
+            } else if !unsupportedVersionsToShow.isEmpty {
+                sleepSyncStatus = .unsupportedFormat(versions: unsupportedVersionsToShow)
             } else if report.parsedFileCount > 0 || report.partialFileCount > 0 {
                 sleepSyncStatus = .noSleepFilesOnWatch(
                     hint: "已解析 \(report.parsedFileCount + report.partialFileCount) 份手表文件，但未包含睡眠记录。提示：若「小米运动健康」刚同步过，手表可能已清空已上传睡眠缓存。"
@@ -1889,7 +1786,8 @@ final class AppState: ObservableObject {
             "型号: \(ble.hardwareInfo.modelCode ?? "-") | 固件: \(ble.hardwareInfo.firmwareVersion ?? "-") | 充电: \(ble.hardwareInfo.isCharging) | 佩戴: \(ble.hardwareInfo.isWorn.map(String.init) ?? "-")",
             "厂商: \(ble.hardwareInfo.manufacturer ?? "-") | BLE栈: \(ble.hardwareInfo.bleStackRevision ?? "-") | HW: \(ble.hardwareInfo.hardwareRevision ?? "-")",
             "MAC: \(ble.hardwareInfo.macAddress ?? "-") | FDAB/0001: \(ble.hardwareInfo.wearSDPHex ?? "-") | FE95/0050: \(ble.hardwareInfo.miServiceVersionHex ?? "-")",
-            "真表表盘数: \(ble.installedWatchfaces.count) | 就绪通道: \(ble.availableWriteChannels.map(\.shortLabel).joined(separator: ", "))",
+            "真表表盘数: \(ble.installedWatchfaces.count) | 就绪通道: \(ble.availableWriteChannels.map(\.shortLabel).joined(separator: ", ")) | 0053状态: \(ble.activityChannelState)",
+            "0053 诊断: \(lastTransferDiscoveredSummary ?? "尚未拉取") | 本地原始归档: \(rawArchive.entries.count) 条 | 睡眠状态: \(sleepSyncStatus.titleText)",
             "--- GATT ---"
         ]
         lines.append(contentsOf: ble.discoveredGATTDetails)
@@ -1936,42 +1834,78 @@ final class AppState: ObservableObject {
 
         var loadedSnap = cache.dailySnapshot
         let rolledOver = loadedSnap.rollOverDayIfNeeded(now: Date())
-        let realNights = cache.sleepNights.filter { $0.source != .demoPreview }
+        // 严格只保留手表直拉数据：清除旧版本曾从 Apple 健康回读并缓存的睡眠与非手表体征字段
+        if !loadedSnap.hasRealSteps { loadedSnap.todaySteps = 0 }
+        if !loadedSnap.hasWatchCalories { loadedSnap.activeCalories = 0 }
+        if !loadedSnap.hasRealDistance { loadedSnap.distanceKm = 0 }
+        if !loadedSnap.hasWatchStandHours { loadedSnap.standHours = 0 }
+        if !loadedSnap.hasRealHeartRate {
+            loadedSnap.currentHeartRate = 0
+            loadedSnap.heartRateHistory = []
+        }
+        if !loadedSnap.hasWatchRestingHR { loadedSnap.restingHeartRate = 0 }
+        if !loadedSnap.hasRealSpO2 {
+            loadedSnap.latestSpO2 = 0
+            loadedSnap.minSpO2 = 0
+            loadedSnap.maxSpO2 = 0
+        }
+        if !loadedSnap.hasRealWatchHRV {
+            loadedSnap.stress.hrvSDNNMs = 0
+        }
+        // 已彻底停用 Apple 健康基线回读：清除所有来自 Apple 健康的基线、运动记录与依赖 Apple 基线的 HRV 差值
+        let hadLegacyHKFields = loadedSnap.hasAnyHealthKitMetric
+            || loadedSnap.baselineRestingHR != nil
+            || loadedSnap.baselineHRVMs != nil
+            || loadedSnap.realDaily7Loads != nil
+            || loadedSnap.realChronic28Load != nil
+            || loadedSnap.latestWorkout != nil
+            || loadedSnap.hasRealWorkout
+            || loadedSnap.stress.hrvBaselineDeltaPercent != 0
+        loadedSnap.stress.hrvBaselineDeltaPercent = 0
+        loadedSnap.baselineRestingHR = nil
+        loadedSnap.baselineHRVMs = nil
+        loadedSnap.latestWorkout = nil
+        loadedSnap.hasRealWorkout = false
+        if !loadedSnap.hasWatchVO2Max {
+            loadedSnap.vo2Max = 0
+            loadedSnap.maximalMET = 0
+        }
+        loadedSnap.hasAnyHealthKitMetric = false
+        loadedSnap.realDaily7Loads = nil
+        loadedSnap.realChronic28Load = nil
+
+        let watchOnlyNights = cache.sleepNights.filter { $0.source == .watchOriginal || $0.source == .watchRefined }
 
         dailySnapshot = loadedSnap
-        sleepNights = realNights
+        sleepNights = watchOnlyNights
 
-        // P0-1 修复：严格基于手表字段来源（hasAnyRealWatchMetric / hasWatchSleep）判断 .watchCached，绝不把纯 HealthKit 历史误标成手表缓存！
-        let hasWatchSleep = realNights.contains { $0.source == .watchOriginal || $0.source == .watchRefined }
-        let hasAnyWatchSource = loadedSnap.hasAnyRealWatchMetric || hasWatchSleep
-        let hasAnyHKSource = loadedSnap.hasAnyHealthKitMetric
-            || realNights.contains { $0.source == .appleHealth }
-            || cache.healthDataSource == .appleHealthHistory
-
+        let hasAnyWatchSource = loadedSnap.hasAnyRealWatchMetric || !watchOnlyNights.isEmpty
         if hasAnyWatchSource {
             healthDataSource = .watchCached
             lastSyncText = rolledOver ? "新的一天已清零 · 等待同步手表" : cache.lastSyncText
-        } else if hasAnyHKSource {
-            healthDataSource = .appleHealthHistory
-            lastSyncText = rolledOver ? "新的一天已清零 · 已保留健康历史" : cache.lastSyncText
         } else {
             healthDataSource = .emptyWaitingSync
+            lastSyncText = "点击「一键同步手表」拉取真机数据"
         }
 
         if let latest = activeSleepNight {
-            sleepSyncStatus = .synced(nightCount: realNights.count, latestLabel: latest.formattedDuration)
+            sleepSyncStatus = .synced(nightCount: watchOnlyNights.count, latestLabel: latest.formattedDuration)
+        }
+        // 若清除了旧版 Apple 健康缓存条目或基线/运动字段，立即写回净化后的本地缓存
+        if watchOnlyNights.count != cache.sleepNights.count || hadLegacyHKFields || cache.healthDataSource == .appleHealthHistory {
+            persistHealthCache()
         }
     }
 
     /// P2-13 修复：在专用串行后台队列合并落盘不可变快照，不阻塞主线程，且显式记录写入错误（绝不旧写覆盖新写）
     private func persistHealthCache() {
-        let realNights = sleepNights.filter { $0.source != .demoPreview }
+        let watchOnlyNights = sleepNights.filter { $0.source == .watchOriginal || $0.source == .watchRefined }
         let snapshot = PersistedHealthCache(
             version: 1,
             savedAt: Date(),
             healthDataSource: healthDataSource,
             dailySnapshot: dailySnapshot,
-            sleepNights: realNights,
+            sleepNights: watchOnlyNights,
             lastSyncText: lastSyncText
         )
         pendingCacheSnapshot = snapshot

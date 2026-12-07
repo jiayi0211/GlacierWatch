@@ -27,7 +27,7 @@ struct HealthKitHistoryBundle {
 
 final class HealthKitManager: ObservableObject {
     @Published var isAuthorized: Bool = false
-    @Published var statusText: String = "待授权 Apple 健康"
+    @Published var statusText: String = "待授权 Apple 健康（单向上传）"
     @Published var lastCommittedAt: Date?
     @Published var lastReadAt: Date?
 
@@ -53,8 +53,11 @@ final class HealthKitManager: ObservableObject {
         return types
     }
 
+    /// 仅申请最小读权限（睡眠与体能训练），专门用于清理 GlacierWatch 自身旧版误写的演示/重复样本，绝不向界面回读第三方数据
     private var readTypes: Set<HKObjectType> {
-        Set(shareTypes.map { $0 as HKObjectType })
+        var types: Set<HKObjectType> = [HKObjectType.workoutType()]
+        if let sleep = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) { types.insert(sleep) }
+        return types
     }
 
     func requestAuthorization() async -> Bool {
@@ -66,7 +69,7 @@ final class HealthKitManager: ObservableObject {
             try await store.requestAuthorization(toShare: shareTypes, read: readTypes)
             await MainActor.run {
                 self.isAuthorized = true
-                self.statusText = "HealthKit 已授权（11 项指标）"
+                self.statusText = "已授权 Apple 健康（单向上传）"
             }
             return true
         } catch {
@@ -109,7 +112,8 @@ final class HealthKitManager: ObservableObject {
             let meta: [String: Any] = [
                 HKMetadataKeyExternalUUID: syncID,
                 HKMetadataKeySyncIdentifier: syncID,
-                HKMetadataKeySyncVersion: syncVer
+                HKMetadataKeySyncVersion: syncVer,
+                "GlacierWatchSource": "watch"
             ]
             samples.append(HKCategorySample(
                 type: sleepType,
@@ -139,7 +143,8 @@ final class HealthKitManager: ObservableObject {
                 let meta: [String: Any] = [
                     HKMetadataKeyExternalUUID: syncID,
                     HKMetadataKeySyncIdentifier: syncID,
-                    HKMetadataKeySyncVersion: syncVer
+                    HKMetadataKeySyncVersion: syncVer,
+                    "GlacierWatchSource": "watch"
                 ]
                 samples.append(HKCategorySample(
                     type: sleepType,
@@ -217,19 +222,122 @@ final class HealthKitManager: ObservableObject {
         }
     }
 
-    /// 一键写入全量体能数据（严格按天去重覆盖更新 + 自动清理重复体能记录，绝不写入零值或空睡眠！）
-    func saveFullDailyBundle(night: SleepNightSummary?, snapshot: DailyHealthSnapshot, isLiveWatchData: Bool = false) async throws -> String {
+    /// 自动清理本 App 旧版本（v2.3.0 之前）曾误写入 Apple 健康的 00:37–07:37 演示睡眠样本：
+    /// 严格限定 `HKSource.default()`、排除带 `"GlacierWatchSource": "watch"` 标记的真机记录、全量检索 (`HKObjectQueryNoLimit`)，
+    /// 且逐段精确校验全部 18 段 `(开始分钟, 结束分钟, 分期)` 序列，绝不误删任何真实睡眠或第三方 App 记录！
+    @discardableResult
+    func cleanupLegacyGlacierDemoSleep() async -> Int {
+        guard isHealthDataAvailable,
+              let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return 0 }
+        let sourcePred = HKQuery.predicateForObjects(from: HKSource.default())
+        let existing: [HKCategorySample] = await withCheckedContinuation { cont in
+            let q = HKSampleQuery(sampleType: sleepType, predicate: sourcePred, limit: HKObjectQueryNoLimit, sortDescriptors: [
+                NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)
+            ]) { _, samples, _ in
+                cont.resume(returning: (samples as? [HKCategorySample]) ?? [])
+            }
+            store.execute(q)
+        }
+        guard !existing.isEmpty else { return 0 }
+
+        // 旧版 SleepNightSummary.sampleNights()[0] 的完整 18 段精确指纹：(startMinuteOfDay, endMinuteOfDay, stage)
+        let expectedDemoSequence: [(Int, Int, SleepStageKind)] = [
+            (37, 41, .awake),
+            (41, 62, .core),
+            (62, 81, .deep),
+            (81, 98, .core),
+            (98, 118, .rem),
+            (118, 136, .core),
+            (136, 139, .awake),
+            (139, 161, .core),
+            (161, 178, .deep),
+            (178, 181, .awake),
+            (181, 198, .rem),
+            (198, 259, .core),
+            (259, 272, .deep),
+            (272, 325, .rem),
+            (325, 327, .awake),
+            (327, 381, .core),
+            (381, 411, .rem),
+            (411, 457, .core)
+        ]
+
+        // 按 3 小时以上的间隙将 GlacierWatch 自身写入的睡眠样本切分为独立夜晚组
+        var groups: [[HKCategorySample]] = []
+        var currentGroup: [HKCategorySample] = []
+        for s in existing {
+            if let prev = currentGroup.last, s.startDate.timeIntervalSince(prev.endDate) > 3 * 3600 {
+                groups.append(currentGroup)
+                currentGroup = [s]
+            } else {
+                currentGroup.append(s)
+            }
+        }
+        if !currentGroup.isEmpty { groups.append(currentGroup) }
+
+        let cal = Calendar.current
+        var toDelete: [HKCategorySample] = []
+        for group in groups {
+            guard group.count == expectedDemoSequence.count else { continue }
+            // 绝不触碰新版已标记为真实手表来源的样本
+            if group.contains(where: { ($0.metadata?["GlacierWatchSource"] as? String) == "watch" }) {
+                continue
+            }
+            var exactMatch = true
+            for (idx, sample) in group.enumerated() {
+                let (expStart, expEnd, expStage) = expectedDemoSequence[idx]
+                let sc = cal.dateComponents([.hour, .minute], from: sample.startDate)
+                let ec = cal.dateComponents([.hour, .minute], from: sample.endDate)
+                let actualStart = (sc.hour ?? -1) * 60 + (sc.minute ?? -1)
+                let actualEnd = (ec.hour ?? -1) * 60 + (ec.minute ?? -1)
+                if actualStart != expStart || actualEnd != expEnd || sample.value != expStage.hkCategoryValue {
+                    exactMatch = false
+                    break
+                }
+            }
+            if exactMatch {
+                toDelete.append(contentsOf: group)
+            }
+        }
+
+        guard !toDelete.isEmpty else { return 0 }
+        return await withCheckedContinuation { cont in
+            store.delete(toDelete) { success, _ in
+                cont.resume(returning: success ? toDelete.count : 0)
+            }
+        }
+    }
+
+    /// 单向一键上传手表真实健康数据至 Apple 健康（按天/按分期去重覆盖更新 + 自动清理本 App 旧版演示记录，绝不回读第三方数据！）
+    func saveFullDailyBundle(
+        night: SleepNightSummary?,
+        extraNights: [SleepNightSummary] = [],
+        snapshot: DailyHealthSnapshot,
+        isLiveWatchData: Bool = false
+    ) async throws -> String {
         try await ensureAuthorized()
-        let cleaned = await cleanupDuplicateGlacierWorkouts()
-        let sleepCount: Int
-        if let night,
-           night.source != .appleHealth,
-           night.source != .demoPreview,
-           night.hasSleepEvidence,
-           (!night.segments.isEmpty || !(night.unstagedIntervals ?? []).isEmpty) {
-            sleepCount = try await saveSleepNight(night)
-        } else {
-            sleepCount = 0
+        let cleanedWorkouts = await cleanupDuplicateGlacierWorkouts()
+        let cleanedDemoSleep = await cleanupLegacyGlacierDemoSleep()
+
+        // 合并待上传的纯手表来源睡眠会话（按 stableSessionKey 去重）
+        var watchNightsToUpload: [SleepNightSummary] = []
+        var seenKeys = Set<String>()
+        let candidates = (night.map { [$0] } ?? []) + extraNights
+        for candidate in candidates {
+            guard candidate.source == .watchOriginal || candidate.source == .watchRefined,
+                  candidate.hasSleepEvidence,
+                  (!candidate.segments.isEmpty || !(candidate.unstagedIntervals ?? []).isEmpty) else {
+                continue
+            }
+            let key = candidate.stableSessionKey.isEmpty ? candidate.id.uuidString : candidate.stableSessionKey
+            if seenKeys.insert(key).inserted {
+                watchNightsToUpload.append(candidate)
+            }
+        }
+
+        var sleepCount = 0
+        for watchNight in watchNightsToUpload {
+            sleepCount += try await saveSleepNight(watchNight)
         }
 
         var quantitySamples: [HKQuantitySample] = []
@@ -368,8 +476,22 @@ final class HealthKitManager: ObservableObject {
         }
         // 注意：不再写入本地演示样例 `latestWorkout`（避免反复重复导入 38分钟/168千卡 虚拟步行记录！）
 
-        let cleanNote = cleaned > 0 ? "（已自动清理 \(cleaned) 条重复体能记录）" : ""
-        let summary = "已去重同步 \(sleepCount) 段睡眠 + 实时体征\(cleanNote)"
+        var cleanNotes: [String] = []
+        if cleanedDemoSleep > 0 { cleanNotes.append("已清理 \(cleanedDemoSleep) 段旧演示睡眠") }
+        if cleanedWorkouts > 0 { cleanNotes.append("已清理 \(cleanedWorkouts) 条重复体能") }
+        let cleanSuffix = cleanNotes.isEmpty ? "" : "（\(cleanNotes.joined(separator: "、"))）"
+
+        let summary: String
+        if sleepCount == 0 && quantitySamples.isEmpty {
+            summary = cleanedDemoSleep > 0 || cleanedWorkouts > 0
+                ? "已清理旧版演示数据\(cleanSuffix)，等待手表新数据"
+                : "当前暂无可上传的手表健康数据，请先同步手表"
+        } else {
+            var parts: [String] = []
+            if sleepCount > 0 { parts.append("\(sleepCount) 段手表睡眠") }
+            if !quantitySamples.isEmpty { parts.append("\(quantitySamples.count) 项手表体征") }
+            summary = "已上传至 Apple 健康：\(parts.joined(separator: " + "))\(cleanSuffix)"
+        }
         await MainActor.run {
             self.lastCommittedAt = Date()
             self.statusText = summary

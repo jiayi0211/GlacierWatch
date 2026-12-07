@@ -176,6 +176,7 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
         case idle
         case listingToday
         case listingPast
+        case listingTodayFull
         case planning
         case downloading(current: Int, total: Int, label: String)
         case persisting(current: Int, total: Int, label: String)
@@ -184,7 +185,7 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
 
         var isRunning: Bool {
             switch self {
-            case .listingToday, .listingPast, .planning, .downloading, .persisting:
+            case .listingToday, .listingPast, .listingTodayFull, .planning, .downloading, .persisting:
                 return true
             default:
                 return false
@@ -204,6 +205,8 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
                 return "正在获取今日健康文件清单 (8,1)…"
             case .listingPast:
                 return "正在获取历史健康文件清单 (8,2)…"
+            case .listingTodayFull:
+                return "正在补查今日全量健康清单 (8,1 full=1)…"
             case .planning:
                 return "正在校验本地归档并计算增量同步计划…"
             case .downloading(let cur, let total, let label):
@@ -236,6 +239,7 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
         let listFailures: Int
         let skippedOrFailedFiles: [WatchFileID]
         let savedFileIDs: [WatchFileID]
+        let discoveredFileIDs: [WatchFileID]
         let finishedAt: Date
 
         var savedFiles: Int { newlyStoredSnapshots + verifiedExistingSnapshots }
@@ -261,6 +265,8 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
 
     private var todayIDs: [WatchFileID] = []
     private var pastIDs: [WatchFileID] = []
+    private var todayFullIDs: [WatchFileID] = []
+    private var discoveredFileIDs: [WatchFileID] = []
     private var listRetryCount: Int = 0
     private var listFailuresCount: Int = 0
     private var queue: [WatchFileID] = []
@@ -287,6 +293,7 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
     private var syncWaiters: [UUID: CheckedContinuation<SyncReport?, Never>] = [:]
 
     private let listTimeoutSeconds: TimeInterval = 6.0
+    private let fullListFallbackTimeoutSeconds: TimeInterval = 4.0
     private let fileNoProgressTimeoutSeconds: TimeInterval = 8.0
     private let fileHardDeadlineSeconds: TimeInterval = 45.0
     private let maxFileRetries: Int = 1
@@ -313,6 +320,8 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
 
         todayIDs.removeAll()
         pastIDs.removeAll()
+        todayFullIDs.removeAll()
+        discoveredFileIDs.removeAll()
         listRetryCount = 0
         listFailuresCount = 0
         queue.removeAll()
@@ -453,13 +462,22 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
                 } else {
                     listFailuresCount += 1
                     listRetryCount = 0
-                    beginQueuedDownloads()
+                    maybeProbeFullTodayOrBeginDownloads()
                 }
                 return
             }
             pastIDs = ids
             listRetryCount = 0
             onLog?(.rx, "[0053同步] (8,2) 历史清单返回 \(ids.count) 份文件")
+            maybeProbeFullTodayOrBeginDownloads()
+        } else if subtype == 1 && phase == .listingTodayFull {
+            cancelStepTimer()
+            if hasProtocolError {
+                onLog?(.info, "[0053同步] (8,1 full=1) 补查返回异常 (status=\(status.map(String.init) ?? "nil"), malformed=\(isMalformed))，按已有清单继续")
+            } else {
+                todayFullIDs = ids
+                onLog?(.rx, "[0053同步] (8,1 full=1) 补查返回 \(ids.count) 份文件")
+            }
             beginQueuedDownloads()
         }
     }
@@ -610,20 +628,46 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
             } else {
                 self.listFailuresCount += 1
                 self.listRetryCount = 0
-                self.beginQueuedDownloads()
+                self.maybeProbeFullTodayOrBeginDownloads()
             }
         }
     }
 
+    /// 若 `(8,1 full=0)` 与 `(8,2)` 均未发现任何睡眠文件，追加一次只读 `(8,1 full=1)` 补查（绝不发送 (8,5) 删表！）
+    private func maybeProbeFullTodayOrBeginDownloads() {
+        let initialCombined = todayIDs + pastIDs
+        let hasSleepCandidate = initialCombined.contains { fid in
+            fid.isSleepDetails || fid.isSleepStages || (fid.category == .activity && fid.subtype == WatchFileID.ActivitySubtype.sleepStages)
+        }
+        if hasSleepCandidate {
+            beginQueuedDownloads()
+            return
+        }
+        phase = .listingTodayFull
+        listRetryCount = 0
+        onLog?(.info, "[0053同步] 常规清单暂未包含睡眠文件，尝试只读补查 (8,1 full=1)…")
+        onSendCommand?(XiaomiWearProtocol.buildActivityFetchToday(forceFull: true))
+        armStepTimer(seconds: fullListFallbackTimeoutSeconds) { [weak self] in
+            guard let self, self.phase == .listingTodayFull else { return }
+            self.onLog?(.info, "[0053同步] (8,1 full=1) 补查无响应，按已有清单继续")
+            self.beginQueuedDownloads()
+        }
+    }
+
     private func beginQueuedDownloads() {
-        guard phase == .listingPast || phase == .listingToday else { return }
+        guard phase == .listingPast || phase == .listingToday || phase == .listingTodayFull else { return }
         phase = .planning
         var uniqueMap: [Data: WatchFileID] = [:]
-        for fid in todayIDs + pastIDs {
+        for fid in todayIDs + todayFullIDs + pastIDs {
             uniqueMap[fid.rawData] = fid
         }
         let mergedSorted = uniqueMap.values.sorted()
+        discoveredFileIDs = mergedSorted
         discoveredTotalCount = mergedSorted.count
+        if !mergedSorted.isEmpty {
+            let breakdown = Self.summarizeDiscoveredFileIDs(mergedSorted)
+            onLog?(.info, "[0053同步] 发现文件明细：\(breakdown)")
+        }
 
         let opGen = generation
         let archiveRef = activeArchive
@@ -729,6 +773,7 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
             listFailures: listFailuresCount,
             skippedOrFailedFiles: skippedOrFailedFiles,
             savedFileIDs: savedFileIDs,
+            discoveredFileIDs: discoveredFileIDs,
             finishedAt: Date()
         )
         let hadLiveWaiters = !syncWaiters.isEmpty
@@ -745,6 +790,20 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
         } else {
             onSyncFinished?(report)
         }
+    }
+
+    static func summarizeDiscoveredFileIDs(_ ids: [WatchFileID]) -> String {
+        guard !ids.isEmpty else { return "无文件 (0 份)" }
+        var counts: [String: Int] = [:]
+        var order: [String] = []
+        for fid in ids {
+            let label = fid.humanLabel
+            if counts[label] == nil {
+                order.append(label)
+            }
+            counts[label, default: 0] += 1
+        }
+        return order.map { "\($0)×\(counts[$0] ?? 1)" }.joined(separator: " · ")
     }
 
     private func releaseRealtimePauseIfNeeded() {

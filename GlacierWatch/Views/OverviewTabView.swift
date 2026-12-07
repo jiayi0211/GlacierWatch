@@ -74,12 +74,18 @@ struct OverviewTabView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
-                        app.triggerAppleHealthRead()
+                        app.syncFullHealthToHealthKit()
                     } label: {
-                        Label("读取健康", systemImage: app.isReadingHealthKit ? "arrow.clockwise" : "heart.text.square")
-                            .foregroundColor(app.healthDataSource == .appleHealthHistory ? GlacierTheme.opticalBlue : .primary)
+                        Label(
+                            "上传健康",
+                            systemImage: app.isSyncingHealthKit
+                                ? "arrow.clockwise"
+                                : (app.healthKit.lastCommittedAt == nil ? "heart.text.square" : "checkmark.circle.fill")
+                        )
+                        .foregroundColor(app.healthKit.lastCommittedAt != nil ? GlacierTheme.opticalBlue : .primary)
                     }
-                    .disabled(app.isReadingHealthKit)
+                    .disabled(app.isSyncingHealthKit)
+                    .accessibilityLabel("上传手表数据至 Apple 健康")
 
                     Button {
                         app.showPairingSheet = true

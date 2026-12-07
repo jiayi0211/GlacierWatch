@@ -76,20 +76,25 @@ struct HealthSleepTabView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
-                        app.triggerAppleHealthRead()
+                        app.syncAllFromWatchNow()
                     } label: {
-                        Label(app.isReadingHealthKit ? "读取…" : "读健康", systemImage: "heart.text.square")
-                            .foregroundColor(app.healthDataSource == .appleHealthHistory ? GlacierTheme.opticalBlue : .primary)
+                        Label(app.isSyncingBLE ? "同步中…" : "同步手表", systemImage: "arrow.triangle.2.circlepath")
+                            .foregroundColor(app.isSyncingBLE ? GlacierTheme.opticalBlue : .primary)
                     }
-                    .disabled(app.isReadingHealthKit)
+                    .disabled(app.isSyncingBLE)
+                    .accessibilityLabel("同步手表数据")
 
                     Button {
                         app.syncFullHealthToHealthKit()
                     } label: {
-                        Label(app.isSyncingHealthKit ? "同步…" : "写健康", systemImage: "arrow.triangle.2.circlepath")
-                            .foregroundColor(.primary)
+                        Label(
+                            app.isSyncingHealthKit ? "上传中…" : "上传健康",
+                            systemImage: app.healthKit.lastCommittedAt == nil ? "heart.text.square" : "checkmark.circle.fill"
+                        )
+                        .foregroundColor(app.healthKit.lastCommittedAt != nil ? GlacierTheme.opticalBlue : .primary)
                     }
                     .disabled(app.isSyncingHealthKit)
+                    .accessibilityLabel("上传至 Apple 健康")
                 }
             }
         }
@@ -98,8 +103,8 @@ struct HealthSleepTabView: View {
     private var sourceIndicatorColor: Color {
         switch app.healthDataSource {
         case .watchBLELive: return GlacierTheme.mint
-        case .watchCached, .appleHealthHistory: return GlacierTheme.opticalBlue
-        case .emptyWaitingSync, .demoPreview: return .secondary
+        case .watchCached: return GlacierTheme.opticalBlue
+        case .appleHealthHistory, .emptyWaitingSync, .demoPreview: return .secondary
         }
     }
 
@@ -131,6 +136,26 @@ struct HealthSleepTabView: View {
                 }
             }
 
+            if let summary = app.lastTransferDiscoveredSummary {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.caption2)
+                        .foregroundColor(GlacierTheme.opticalBlue)
+                        .padding(.top, 1)
+                    Text(summary)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(GlacierTheme.opticalBlue.opacity(0.08))
+                )
+            }
+
             HStack(spacing: 10) {
                 Button {
                     app.syncAllFromWatchNow()
@@ -153,9 +178,9 @@ struct HealthSleepTabView: View {
                 .disabled(app.isSyncingBLE)
 
                 Button {
-                    app.triggerAppleHealthRead()
+                    app.copyAllLogsToClipboard()
                 } label: {
-                    Text("读 Apple 健康")
+                    Text("复制 0053 日志")
                         .font(.caption.weight(.semibold))
                         .foregroundColor(GlacierTheme.opticalBlue)
                         .padding(.horizontal, 14)
@@ -166,7 +191,16 @@ struct HealthSleepTabView: View {
                         )
                 }
                 .buttonStyle(ApplePressButtonStyle())
-                .disabled(app.isReadingHealthKit)
+            }
+
+            if !app.rawArchive.entries.isEmpty {
+                Button {
+                    app.copyAnonymizedRawArchiveToClipboard()
+                } label: {
+                    Label("复制脱敏 0053 原始档案（共 \(app.rawArchive.entries.count) 份）", systemImage: "square.and.arrow.up")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(GlacierTheme.opticalBlue)
+                }
             }
 
             #if ENABLE_PROTOCOL_LAB
@@ -174,9 +208,9 @@ struct HealthSleepTabView: View {
                 Button {
                     app.showLabSheet = true
                 } label: {
-                    Label("前往协议实验室导出脱敏睡眠样本", systemImage: "terminal")
+                    Label("打开协议实验室查看原始包", systemImage: "terminal")
                         .font(.caption.weight(.semibold))
-                        .foregroundColor(GlacierTheme.opticalBlue)
+                        .foregroundColor(.secondary)
                 }
             }
             #endif

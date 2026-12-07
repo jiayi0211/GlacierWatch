@@ -235,7 +235,7 @@ enum WellnessAnalyticsEngine {
                 acwrRatio: 0,
                 statusLabel: "等待同步负荷",
                 daily7Loads: Array(repeating: 0, count: 7),
-                insightText: "同步手表或读取 Apple 健康 28 日活动记录后生成真实训练负荷比。"
+                insightText: "同步手表多日活动记录后生成真实训练负荷比。"
             )
         }
         let todayLoad = max(5.0, Double(snapshot.activeCalories) * 0.22)
@@ -246,7 +246,7 @@ enum WellnessAnalyticsEngine {
             acwrRatio: 1.0,
             statusLabel: "仅今日样本",
             daily7Loads: daily7,
-            insightText: "当前仅有今日单日活动数据，累积多日同步或读取 Apple 健康后可计算 7/28 日负荷比。"
+            insightText: "当前仅有今日单日手表活动数据，累积多日同步后可计算 7/28 日负荷比。"
         )
     }
 

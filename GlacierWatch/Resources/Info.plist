@@ -27,7 +27,7 @@
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>GlacierWatch 需要使用蓝牙与兼容手表建立本地连接并保持通知同步。</string>
 	<key>NSHealthShareUsageDescription</key>
-	<string>GlacierWatch 需要读取 Apple 健康中的既有记录，以避免重复写入睡眠与心率样本。</string>
+	<string>GlacierWatch 仅在清理本应用自身旧版写入的演示或重复记录时核对本应用样本，不从 Apple 健康向界面回读第三方数据。</string>
 	<key>NSHealthUpdateUsageDescription</key>
 	<string>GlacierWatch 需要将手表本地同步的睡眠分期、心率、血氧、步数与运动记录写入 Apple 健康。所有数据仅保存在本机，不上传任何第三方服务器。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>

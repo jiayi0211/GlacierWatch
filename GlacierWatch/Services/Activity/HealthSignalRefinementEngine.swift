@@ -1050,6 +1050,7 @@ enum HealthSignalRefinementEngine {
         let sleepSessionCount: Int
         let hasAnySleepFiles: Bool
         let unsupportedSleepVersions: [String]
+        let unsupportedActivityLabels: [String]
         let oxygen: OxygenAnalysis
         let hrv: HRVAnalysis
         let latestDailySummary: ParsedDailySummary?
@@ -1138,6 +1139,7 @@ enum HealthSignalRefinementEngine {
         var manualDedup: [String: ParsedManualSample] = [:]
         var diagnostics: [String: RawHealthArchive.ParseDiagnostic] = [:]
         var unsupportedSleepVersionSet: Set<String> = []
+        var unsupportedActivityLabelSet: Set<String> = []
 
         var parsedCount = 0
         var partialCount = 0
@@ -1201,9 +1203,14 @@ enum HealthSignalRefinementEngine {
             case .unsupportedVersion(let fileID, let detail):
                 if item.isLatestForFileID {
                     unsupportedCount += 1
-                    if fileID.isSleepDetails || fileID.isSleepStages {
-                        let tag = fileID.isSleepDetails ? "SleepDetails v\(fileID.version)" : "SleepStages v\(fileID.version)"
+                    if fileID.isSleepDetails || fileID.isSleepStages || (fileID.category == .activity && fileID.subtype == WatchFileID.ActivitySubtype.sleepStages) {
+                        let tag = fileID.isSleepDetails
+                            ? "SleepDetails v\(fileID.version)"
+                            : "SleepStages(\(fileID.detailType.label)) v\(fileID.version)"
                         unsupportedSleepVersionSet.insert(tag)
+                    }
+                    if fileID.category == .activity {
+                        unsupportedActivityLabelSet.insert(fileID.humanLabel)
                     }
                 }
                 diagnostics[entry.id] = .init(status: .unsupportedVersion, summary: detail, errorOffset: nil, updatedAt: now)
@@ -1288,6 +1295,7 @@ enum HealthSignalRefinementEngine {
         )
 
         let unsupportedSleepVersions = unsupportedSleepVersionSet.sorted()
+        let unsupportedActivityLabels = unsupportedActivityLabelSet.sorted()
         let hasAnySleepFiles = !sleepDetailsList.isEmpty || !sleepStagesList.isEmpty || !unsupportedSleepVersions.isEmpty
 
         let report = RefinedWatchReport(
@@ -1295,6 +1303,7 @@ enum HealthSignalRefinementEngine {
             sleepSessionCount: allSleepNights.count,
             hasAnySleepFiles: hasAnySleepFiles,
             unsupportedSleepVersions: unsupportedSleepVersions,
+            unsupportedActivityLabels: unsupportedActivityLabels,
             oxygen: combinedOxygen,
             hrv: combinedHRV,
             latestDailySummary: todaySummary ?? latestSummary,
