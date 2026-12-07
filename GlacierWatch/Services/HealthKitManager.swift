@@ -742,7 +742,7 @@ final class HealthKitManager: ObservableObject {
             weeklyBars: weeklyBars,
             stableSessionKey: stableKey,
             source: .appleHealth,
-            isNap: totalAsleepMinutes < 180
+            isNap: totalAsleep < 180
         )
     }
 

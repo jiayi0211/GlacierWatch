@@ -1915,7 +1915,7 @@ final class AppState: ObservableObject {
         let lastSyncText: String
     }
 
-    private static var healthCacheFileURL: URL {
+    nonisolated private static var healthCacheFileURL: URL {
         let fm = FileManager.default
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fm.temporaryDirectory
