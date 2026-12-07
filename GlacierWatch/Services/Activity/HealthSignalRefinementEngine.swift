@@ -702,10 +702,16 @@ enum HealthSignalRefinementEngine {
         let originalSegments: [SleepSegment]
         let refinedSegments: [SleepSegment]
         let isUnstagedOnly: Bool
+        let isBedWindowOnly: Bool
         let unstagedAsleepMinutes: Int?
         let unstagedIntervals: [UnstagedSleepInterval]
         let isExperimentalAdjusted: Bool
+        let experimentalAdjustmentNote: String?
         let isFromPartialFile: Bool
+        let isNap: Bool
+        let stableSessionKey: String
+        let sourceFileIDHex: String?
+        let originalStats: SleepOriginalStats?
         let confidence: FusionConfidence
         let note: String
         let oxygen: OxygenAnalysis
@@ -802,18 +808,73 @@ enum HealthSignalRefinementEngine {
         // 标准化为严格单调、无重叠的睡眠分期时间线
         originalSegments = normalizeNonOverlappingSegments(originalSegments)
 
+        // 记录手表原厂原始统计（供默认忠实展示及与实验性裁剪对照）
+        let originalStats: SleepOriginalStats? = {
+            if let st = pairedStages, !st.isEmptyNoData {
+                let stageSum = st.deepMinutes + st.lightMinutes + st.remMinutes
+                let totalAsleep = st.sleepDurationMin > 0 ? st.sleepDurationMin : (stageSum > 0 ? stageSum : nil)
+                return SleepOriginalStats(
+                    bedTime: Date(timeIntervalSince1970: TimeInterval(st.bedTime)),
+                    wakeTime: Date(timeIntervalSince1970: TimeInterval(st.wakeupTime)),
+                    totalAsleepMinutes: totalAsleep,
+                    deepMinutes: st.deepMinutes > 0 ? st.deepMinutes : nil,
+                    coreMinutes: st.lightMinutes > 0 ? st.lightMinutes : nil,
+                    remMinutes: st.remMinutes > 0 ? st.remMinutes : nil,
+                    awakeMinutes: st.wakeMinutes > 0 ? st.wakeMinutes : nil,
+                    sourceLabel: "手表原厂 SleepStages v\(st.fileID.version)"
+                )
+            }
+            if let sd = pairedDetails, let sum = sd.latestSummary {
+                let stageSum = sum.deepDurationMin + sum.lightDurationMin + sum.remDurationMin
+                let totalAsleep = sum.sleepDurationMin > 0 ? sum.sleepDurationMin : (stageSum > 0 ? stageSum : nil)
+                return SleepOriginalStats(
+                    bedTime: Date(timeIntervalSince1970: TimeInterval(sd.bedTime)),
+                    wakeTime: Date(timeIntervalSince1970: TimeInterval(sd.wakeupTime)),
+                    totalAsleepMinutes: totalAsleep,
+                    deepMinutes: sum.deepDurationMin > 0 ? sum.deepDurationMin : nil,
+                    coreMinutes: sum.lightDurationMin > 0 ? sum.lightDurationMin : nil,
+                    remMinutes: sum.remDurationMin > 0 ? sum.remDurationMin : nil,
+                    awakeMinutes: sum.wakeDurationMin > 0 ? sum.wakeDurationMin : nil,
+                    sourceLabel: "手表原厂 Type16 汇总"
+                )
+            }
+            if !originalSegments.isEmpty, let first = originalSegments.first, let maxEnd = originalSegments.map(\.end).max() {
+                let deep = originalSegments.filter { $0.stage == .deep }.reduce(0) { $0 + $1.durationMinutes }
+                let core = originalSegments.filter { $0.stage == .core }.reduce(0) { $0 + $1.durationMinutes }
+                let rem = originalSegments.filter { $0.stage == .rem }.reduce(0) { $0 + $1.durationMinutes }
+                let awake = originalSegments.filter { $0.stage == .awake }.reduce(0) { $0 + $1.durationMinutes }
+                return SleepOriginalStats(
+                    bedTime: first.start,
+                    wakeTime: maxEnd,
+                    totalAsleepMinutes: deep + core + rem,
+                    deepMinutes: deep,
+                    coreMinutes: core,
+                    remMinutes: rem,
+                    awakeMinutes: awake,
+                    sourceLabel: "手表原厂分期"
+                )
+            }
+            return nil
+        }()
+
         let isUnstagedOnly = originalSegments.isEmpty
+        var isBedWindowOnly = false
         var finalUnstagedIntervals: [UnstagedSleepInterval] = []
+        var unstagedMins: Int? = nil
+
         if isUnstagedOnly {
             if !eventUnstagedIntervals.isEmpty {
                 finalUnstagedIntervals = eventUnstagedIntervals
+                unstagedMins = finalUnstagedIntervals.reduce(0) { $0 + $1.durationMinutes }
+            } else if let factoryAsleep = originalStats?.totalAsleepMinutes, factoryAsleep > 0, rawBedTS > 0, rawWakeTS > rawBedTS {
+                // P0-3 修复：总时长与区间证据严格分离！仅有原厂总时长时保留 unstagedMins 展示，绝不将整个 [bedTime, wakeTime] 扩充为已睡区间！
+                finalUnstagedIntervals = []
+                unstagedMins = factoryAsleep
             } else if rawBedTS > 0, rawWakeTS > rawBedTS {
-                finalUnstagedIntervals = [
-                    UnstagedSleepInterval(
-                        start: Date(timeIntervalSince1970: rawBedTS),
-                        end: Date(timeIntervalSince1970: rawWakeTS)
-                    )
-                ]
+                // P0-06 修复：仅含头部就寝/起床窗口而无分期、无事件、无原厂已睡时长时，严格标记为就寝窗口，绝不宣称为 100% 已睡！
+                isBedWindowOnly = true
+                finalUnstagedIntervals = []
+                unstagedMins = nil
             } else {
                 return nil
             }
@@ -824,9 +885,12 @@ enum HealthSignalRefinementEngine {
         if let first = originalSegments.first, let maxEnd = originalSegments.map(\.end).max() {
             origBed = first.start
             origWake = maxEnd
+        } else if let first = finalUnstagedIntervals.first, let maxEnd = finalUnstagedIntervals.map(\.end).max() {
+            origBed = first.start
+            origWake = maxEnd
         } else {
-            origBed = finalUnstagedIntervals.first!.start
-            origWake = finalUnstagedIntervals.map(\.end).max()!
+            origBed = Date(timeIntervalSince1970: rawBedTS)
+            origWake = Date(timeIntervalSince1970: rawWakeTS)
         }
 
         let nightWindowStart = origBed.timeIntervalSince1970 - 1800
@@ -849,7 +913,7 @@ enum HealthSignalRefinementEngine {
             }
         }
 
-        // 实验性边界校对：仅修剪首尾明显步行（步数 >= 20/分）误判，保留原厂中间分期
+        // 实验性边界校对：仅作为可选对照存入 `refinedSegments`，默认展示严格保留手表原厂 `originalSegments`！
         var refinedSegments = originalSegments
         var trimmedStartMin = 0
         var trimmedEndMin = 0
@@ -897,23 +961,35 @@ enum HealthSignalRefinementEngine {
             isFromTruncatedFile: isFromPartialFile
         )
 
-        let finalBed = refinedSegments.first?.start ?? origBed
-        let finalWake = refinedSegments.map(\.end).max() ?? origWake
-        let unstagedMins: Int? = isUnstagedOnly
-            ? finalUnstagedIntervals.reduce(0) { $0 + $1.durationMinutes }
-            : nil
-        let sleepSpanMin = max(1, Int((finalWake.timeIntervalSince(finalBed) / 60.0).rounded()))
+        let sleepSpanMin = max(1, Int((origWake.timeIntervalSince(origBed) / 60.0).rounded()))
         let wasAdjusted = (trimmedStartMin > 0 || trimmedEndMin > 0)
-        let hasMultiStage = Set(refinedSegments.map(\.stage)).count >= 3
+        let hasMultiStage = Set(originalSegments.map(\.stage)).count >= 3
         let hrCoverageRatio = sleepSpanMin > 0 ? min(1.0, Double(hrSamples.count) / Double(max(1, sleepSpanMin / 5))) : 0.0
 
-        // 严谨置信度分级：部分截断/无分期必为低置信；实验性边界裁剪最高为中置信；高置信需多期+完整文件+充足心率覆盖
-        let confidence: FusionConfidence = {
-            if isUnstagedOnly || isFromPartialFile || !hasMultiStage {
-                return .low
+        // 区分白天午睡/零星小睡与夜间主睡眠：白天 <3 小时小睡绝不顶掉昨晚主睡眠
+        let asleepForNapCheck: Int = {
+            if !originalSegments.isEmpty {
+                return originalSegments.filter { $0.stage != .awake }.reduce(0) { $0 + $1.durationMinutes }
             }
-            if wasAdjusted {
-                return .medium
+            if let f = originalStats?.totalAsleepMinutes, f > 0 { return f }
+            return unstagedMins ?? sleepSpanMin
+        }()
+        let cal = Calendar.current
+        let bedHour = cal.component(.hour, from: origBed)
+        let wakeHour = cal.component(.hour, from: origWake)
+        let spansNocturnalWindow = (bedHour >= 20 || bedHour < 6)
+            || (wakeHour >= 22 || wakeHour < 10)
+            || !cal.isDate(origBed, inSameDayAs: origWake)
+        let isNap = asleepForNapCheck < 180 && !spansNocturnalWindow
+
+        let bedBucket = Int((origBed.timeIntervalSince1970 / 900.0).rounded())
+        let wakeBucket = Int((origWake.timeIntervalSince1970 / 900.0).rounded())
+        let stableSessionKey = "watch_\(isNap ? "nap" : "main")_\(bedBucket)_\(wakeBucket)"
+
+        // 严谨置信度分级：部分截断/无分期/仅就寝窗口必为低置信；高置信需多期+完整文件+充足心率覆盖
+        let confidence: FusionConfidence = {
+            if isUnstagedOnly || isBedWindowOnly || isFromPartialFile || !hasMultiStage {
+                return .low
             }
             if hrCoverageRatio >= 0.60 || hrv.isAvailable {
                 return .high
@@ -921,29 +997,43 @@ enum HealthSignalRefinementEngine {
             return .medium
         }()
 
+        let experimentalNote: String? = wasAdjusted
+            ? "实验性边界参考：依据同步步数识别入睡前 \(trimmedStartMin)m / 起床后 \(trimmedEndMin)m 活动，默认仍忠实展示手表原厂分期"
+            : nil
+
         let note: String
-        if isUnstagedOnly {
-            note = "低置信度：原始文件仅含入睡/起床时间或事件（\(finalUnstagedIntervals.count) 段未分期区间，绝不捏造浅睡）"
+        if isBedWindowOnly {
+            note = "低置信度：原始睡眠文件仅含就寝/起床窗口，不含分期与已睡时长（已按就寝窗口展示，不写入 Apple 健康）"
+        } else if isUnstagedOnly && finalUnstagedIntervals.isEmpty {
+            note = "低置信度：手表原厂仅提供睡眠总时长（未附带起止分段），已忠实展示原厂总时长，不虚构区间写入 Apple 健康"
+        } else if isUnstagedOnly {
+            note = "低置信度：原始文件仅含入睡/起床事件（\(finalUnstagedIntervals.count) 段未分期区间，绝不捏造浅睡分期）"
         } else if isFromPartialFile {
-            note = "低置信度：原始睡眠文件存在截断或块回滚（仅展示已恢复分期）"
-        } else if wasAdjusted {
-            note = "实验性边界校对：依据同步步数修剪入睡前 \(trimmedStartMin)m / 起床后 \(trimmedEndMin)m 活动误判（保留原厂分期）"
+            note = "低置信度：原始睡眠文件存在截断或块回滚（仅展示已恢复原厂分期）"
         } else if !hasMultiStage {
             note = "低置信度：手表原始文件分期类型不足 3 种"
+        } else if wasAdjusted {
+            note = "忠实展示 K65 原厂分期（另提供实验性步数边界裁剪对照）"
         } else {
             note = "睡眠分期核验：K65 原厂分期完整且与同步活动度一致"
         }
 
         return SleepFusionResult(
-            bedTime: finalBed,
-            wakeTime: finalWake,
+            bedTime: origBed,
+            wakeTime: origWake,
             originalSegments: originalSegments,
             refinedSegments: refinedSegments,
             isUnstagedOnly: isUnstagedOnly,
+            isBedWindowOnly: isBedWindowOnly,
             unstagedAsleepMinutes: unstagedMins,
             unstagedIntervals: finalUnstagedIntervals,
             isExperimentalAdjusted: wasAdjusted,
+            experimentalAdjustmentNote: experimentalNote,
             isFromPartialFile: isFromPartialFile,
+            isNap: isNap,
+            stableSessionKey: stableSessionKey,
+            sourceFileIDHex: sourceFileIDHex,
+            originalStats: originalStats,
             confidence: confidence,
             note: note,
             oxygen: oxygen,
@@ -957,6 +1047,9 @@ enum HealthSignalRefinementEngine {
 
     struct RefinedWatchReport: Equatable, Sendable {
         let sleepFusion: SleepFusionResult?
+        let sleepSessionCount: Int
+        let hasAnySleepFiles: Bool
+        let unsupportedSleepVersions: [String]
         let oxygen: OxygenAnalysis
         let hrv: HRVAnalysis
         let latestDailySummary: ParsedDailySummary?
@@ -976,21 +1069,32 @@ enum HealthSignalRefinementEngine {
             if hrv.isAvailable, let sdnn = hrv.sdnnMs, let rmssd = hrv.rmssdMs {
                 parts.append(String(format: "HRV SDNN %.0f / RMSSD %.0f ms", sdnn, rmssd))
             }
-            if let sleep = sleepFusion {
-                parts.append("睡眠 \(sleep.confidence.rawValue)")
+            if sleepSessionCount > 0, let sleep = sleepFusion {
+                parts.append("睡眠 \(sleepSessionCount)段(\(sleep.confidence.rawValue))")
+            } else if !unsupportedSleepVersions.isEmpty {
+                parts.append("睡眠待适配(\(unsupportedSleepVersions.joined(separator: ",")))")
             }
             return parts.isEmpty ? "已归档 \(parsedFileCount) 份原始文件" : parts.joined(separator: " · ")
         }
     }
 
     struct DailySnapshotPatch: Equatable, Sendable {
+        var dayKey: String = ""
         var todaySteps: Int?
+        var stepsMeasuredAt: Date?
         var activeCalories: Int?
+        var caloriesMeasuredAt: Date?
+        var distanceMeters: Int?
+        var distanceMeasuredAt: Date?
         var standHours: Int?
+        var standHoursMeasuredAt: Date?
         var restingHeartRate: Int?
         var currentHeartRate: Int?
+        var currentHeartRateMeasuredAt: Date?
         var heartRateHistory: [Int]?
+        var timedHeartRatePoints: [TimedHeartRatePoint]?
         var latestSpO2: Int?
+        var latestSpO2MeasuredAt: Date?
         var minSpO2: Int?
         var maxSpO2: Int?
         var spo2History: [Int]?
@@ -1006,7 +1110,7 @@ enum HealthSignalRefinementEngine {
         var hrvSourceFileIDHex: String?
         /// 标记本次补丁中至少有一项来自真实手表今日或最新睡眠数据
         var hasAnyRealMetric: Bool {
-            todaySteps != nil || activeCalories != nil || standHours != nil
+            todaySteps != nil || activeCalories != nil || distanceMeters != nil || standHours != nil
                 || restingHeartRate != nil || currentHeartRate != nil
                 || latestSpO2 != nil || averageStress != nil || hrvIsFromRealRR
         }
@@ -1015,6 +1119,7 @@ enum HealthSignalRefinementEngine {
     struct ArchiveProcessingOutput: Sendable {
         let report: RefinedWatchReport
         let sleepNight: SleepNightSummary?
+        let sleepNights: [SleepNightSummary]
         let dailyPatch: DailySnapshotPatch
         let diagnosticUpdates: [String: RawHealthArchive.ParseDiagnostic]
     }
@@ -1032,6 +1137,7 @@ enum HealthSignalRefinementEngine {
         var sleepStagesList: [ParsedSleepStages] = []
         var manualDedup: [String: ParsedManualSample] = [:]
         var diagnostics: [String: RawHealthArchive.ParseDiagnostic] = [:]
+        var unsupportedSleepVersionSet: Set<String> = []
 
         var parsedCount = 0
         var partialCount = 0
@@ -1046,7 +1152,10 @@ enum HealthSignalRefinementEngine {
         let nextDayStart = UInt32(max(0, nextDayDate.timeIntervalSince1970))
         let futureCap = UInt32(max(0, now.timeIntervalSince1970 + 300))
 
-        for item in items {
+        // 按最近核验时间升序处理，确保同分钟多文件合并时较新快照字段优先，且不会用 nil 覆盖旧非空字段
+        let orderedItems = items.sorted { $0.entry.lastVerifiedAt < $1.entry.lastVerifiedAt }
+
+        for item in orderedItems {
             if Task.isCancelled { break }
             let entry = item.entry
             let res = XiaomiActivityParsers.parse(rawData: item.rawData)
@@ -1089,8 +1198,14 @@ enum HealthSignalRefinementEngine {
                     manualDedup: &manualDedup
                 )
 
-            case .unsupportedVersion(_, let detail):
-                if item.isLatestForFileID { unsupportedCount += 1 }
+            case .unsupportedVersion(let fileID, let detail):
+                if item.isLatestForFileID {
+                    unsupportedCount += 1
+                    if fileID.isSleepDetails || fileID.isSleepStages {
+                        let tag = fileID.isSleepDetails ? "SleepDetails v\(fileID.version)" : "SleepStages v\(fileID.version)"
+                        unsupportedSleepVersionSet.insert(tag)
+                    }
+                }
                 diagnostics[entry.id] = .init(status: .unsupportedVersion, summary: detail, errorOffset: nil, updatedAt: now)
 
             case .corrupted(_, let offset, let reason):
@@ -1099,42 +1214,68 @@ enum HealthSignalRefinementEngine {
             }
         }
 
+        // P1-14 修复：同时间戳分钟记录逐字段合并，绝不让后到达记录的 nil 覆写已有心率/血氧/压力/距离！
         var minuteByTS: [UInt32: ParsedDailyMinuteRecord] = [:]
         for rec in dailyMinutes {
-            minuteByTS[rec.timestamp] = rec
+            if let prev = minuteByTS[rec.timestamp] {
+                minuteByTS[rec.timestamp] = mergeMinuteRecord(prev, with: rec)
+            } else {
+                minuteByTS[rec.timestamp] = rec
+            }
         }
         let mergedMinutes = minuteByTS.values.sorted { $0.timestamp < $1.timestamp }
         let manualSamples = manualDedup.values.sorted { $0.timestamp < $1.timestamp }
 
-        let bestSleepDetails = selectLatestSleepDetails(sleepDetailsList)
-        let bestSleepStages = selectLatestSleepStages(sleepStagesList)
-
-        let sleepFusion = fuseSleep(
-            sleepDetails: bestSleepDetails,
-            sleepStages: bestSleepStages,
+        // P0-06 + P1-12 修复：完整保留归档内所有夜晚睡眠与白天小睡，主睡眠优先（白天小睡绝不顶掉昨晚主睡眠）
+        let allFusions = buildAllSleepFusions(
+            sleepDetailsList: sleepDetailsList,
+            sleepStagesList: sleepStagesList,
             dailyMinutes: mergedMinutes,
             stageMapping: stageMapping
         )
+        let primarySleepFusion = allFusions.first(where: { !$0.isNap }) ?? allFusions.first
+        let allSleepNights = allFusions.map { buildSleepNightSummary(from: $0, allFusions: allFusions, now: now) }
+        let primaryNightSummary = allSleepNights.first(where: { !$0.isNap }) ?? allSleepNights.first
 
         let todayMinutes = mergedMinutes.filter { $0.timestamp >= todayStart && $0.timestamp < nextDayStart && $0.timestamp <= futureCap }
 
+        var todaySpO2Inputs: [TimedU8Sample] = todayMinutes.compactMap { rec in
+            guard let v = rec.spo2 else { return nil }
+            return TimedU8Sample(timestamp: TimeInterval(rec.timestamp), value: v)
+        }
+        for m in manualSamples where m.kind == .spo2 && m.timestamp >= todayStart && m.timestamp < nextDayStart && m.timestamp <= futureCap {
+            todaySpO2Inputs.append(TimedU8Sample(timestamp: TimeInterval(m.timestamp), value: Int(m.value.rounded())))
+        }
+        let todayOxygen = analyzeOxygen(samples: todaySpO2Inputs, minuteActivity: todayMinutes)
+
+        // P1-15 修复：按最新有效采样时间戳比较今日血氧与近期（<=36h）睡眠血氧，绝不让数日前旧睡眠血氧覆写今日读数！
+        let todayLatestSpO2TS = todayOxygen.samples.last(where: { $0.quality != .outOfRange })?.timestamp
+        let sleepLatestSpO2TS: TimeInterval? = {
+            guard let sf = primarySleepFusion, sf.oxygen.hasValidData,
+                  let ts = sf.oxygen.samples.last(where: { $0.quality != .outOfRange })?.timestamp,
+                  (now.timeIntervalSince1970 - ts) <= 36 * 3600 else {
+                return nil
+            }
+            return ts
+        }()
+
         let combinedOxygen: OxygenAnalysis
-        if let sf = sleepFusion, sf.oxygen.hasValidData {
+        let latestSpO2MeasuredAt: Date?
+        if let sleepTS = sleepLatestSpO2TS, let sf = primarySleepFusion,
+           todayLatestSpO2TS == nil || sleepTS > todayLatestSpO2TS! {
             combinedOxygen = sf.oxygen
+            latestSpO2MeasuredAt = Date(timeIntervalSince1970: sleepTS)
+        } else if todayOxygen.hasValidData {
+            combinedOxygen = todayOxygen
+            latestSpO2MeasuredAt = todayLatestSpO2TS.map { Date(timeIntervalSince1970: $0) }
         } else {
-            var allSpO2: [TimedU8Sample] = todayMinutes.compactMap { rec in
-                guard let v = rec.spo2 else { return nil }
-                return TimedU8Sample(timestamp: TimeInterval(rec.timestamp), value: v)
-            }
-            for m in manualSamples where m.kind == .spo2 && m.timestamp >= todayStart && m.timestamp < nextDayStart && m.timestamp <= futureCap {
-                allSpO2.append(TimedU8Sample(timestamp: TimeInterval(m.timestamp), value: Int(m.value.rounded())))
-            }
-            combinedOxygen = analyzeOxygen(samples: allSpO2, minuteActivity: todayMinutes)
+            combinedOxygen = todayOxygen
+            latestSpO2MeasuredAt = nil
         }
 
-        let combinedHRV = sleepFusion?.hrv ?? .unavailable(reason: "尚未采集到包含 Type 1 RR 间期的原始睡眠文件")
-        let nightSummary: SleepNightSummary? = sleepFusion.map { buildSleepNightSummary(from: $0, now: now) }
+        let combinedHRV = primarySleepFusion?.hrv ?? .unavailable(reason: "尚未采集到包含 Type 1 RR 间期的原始睡眠文件")
         let patch = buildDailyPatch(
+            dayKey: DailyHealthSnapshot.makeDayKey(now),
             todaySummary: todaySummary,
             todayMinutes: todayMinutes,
             manuals: manualSamples,
@@ -1142,11 +1283,18 @@ enum HealthSignalRefinementEngine {
             nextDayStart: nextDayStart,
             futureCap: futureCap,
             oxygen: combinedOxygen,
+            latestSpO2MeasuredAt: latestSpO2MeasuredAt,
             hrv: combinedHRV
         )
 
+        let unsupportedSleepVersions = unsupportedSleepVersionSet.sorted()
+        let hasAnySleepFiles = !sleepDetailsList.isEmpty || !sleepStagesList.isEmpty || !unsupportedSleepVersions.isEmpty
+
         let report = RefinedWatchReport(
-            sleepFusion: sleepFusion,
+            sleepFusion: primarySleepFusion,
+            sleepSessionCount: allSleepNights.count,
+            hasAnySleepFiles: hasAnySleepFiles,
+            unsupportedSleepVersions: unsupportedSleepVersions,
             oxygen: combinedOxygen,
             hrv: combinedHRV,
             latestDailySummary: todaySummary ?? latestSummary,
@@ -1160,7 +1308,8 @@ enum HealthSignalRefinementEngine {
         )
         return ArchiveProcessingOutput(
             report: report,
-            sleepNight: nightSummary,
+            sleepNight: primaryNightSummary,
+            sleepNights: allSleepNights,
             dailyPatch: patch,
             diagnosticUpdates: diagnostics
         )
@@ -1218,6 +1367,7 @@ enum HealthSignalRefinementEngine {
 
     /// 严格按“今日”范围 `[todayStart, nextDayStart)` 构建 DailySnapshotPatch：绝不拿昨日摘要或历史/未来记录覆写今日体征
     private static func buildDailyPatch(
+        dayKey: String,
         todaySummary: ParsedDailySummary?,
         todayMinutes: [ParsedDailyMinuteRecord],
         manuals: [ParsedManualSample],
@@ -1225,37 +1375,100 @@ enum HealthSignalRefinementEngine {
         nextDayStart: UInt32,
         futureCap: UInt32,
         oxygen: OxygenAnalysis,
+        latestSpO2MeasuredAt: Date?,
         hrv: HRVAnalysis
     ) -> DailySnapshotPatch {
         var patch = DailySnapshotPatch()
+        patch.dayKey = dayKey
+
+        // R2-06 修复：各字段严格使用自身真实所属时间戳（绝不借用无关分钟记录时间虚增旧摘要新鲜度！）
+        let stepMinuteRecs = todayMinutes.compactMap { r -> (UInt32, Int)? in
+            guard let v = r.steps else { return nil }
+            return (r.timestamp, v)
+        }
+        let calMinuteRecs = todayMinutes.compactMap { r -> (UInt32, Int)? in
+            guard let v = r.activeCalories else { return nil }
+            return (r.timestamp, v)
+        }
+        let sumMinuteSteps = stepMinuteRecs.reduce(0) { $0 + $1.1 }
+        let sumMinuteCals = calMinuteRecs.reduce(0) { $0 + $1.1 }
 
         if let s = todaySummary {
-            if let steps = s.steps { patch.todaySteps = Int(steps) }
-            if let kcal = s.activeCalories { patch.activeCalories = Int(kcal) }
-            if let stand = s.standingHours { patch.standHours = stand }
+            let summaryDate = Date(timeIntervalSince1970: TimeInterval(s.fileID.timestamp))
+            if let steps = s.steps {
+                let summarySteps = Int(steps)
+                if !stepMinuteRecs.isEmpty && sumMinuteSteps > summarySteps,
+                   let latestMinTS = stepMinuteRecs.last?.0 {
+                    patch.todaySteps = sumMinuteSteps
+                    patch.stepsMeasuredAt = Date(timeIntervalSince1970: TimeInterval(latestMinTS))
+                } else {
+                    patch.todaySteps = summarySteps
+                    patch.stepsMeasuredAt = summaryDate
+                }
+            }
+            if let kcal = s.activeCalories {
+                let summaryCals = Int(kcal)
+                if !calMinuteRecs.isEmpty && sumMinuteCals > summaryCals,
+                   let latestMinTS = calMinuteRecs.last?.0 {
+                    patch.activeCalories = sumMinuteCals
+                    patch.caloriesMeasuredAt = Date(timeIntervalSince1970: TimeInterval(latestMinTS))
+                } else {
+                    patch.activeCalories = summaryCals
+                    patch.caloriesMeasuredAt = summaryDate
+                }
+            }
+            if let stand = s.standingHours {
+                patch.standHours = stand
+                patch.standHoursMeasuredAt = summaryDate
+            }
             if let restHR = s.hrResting, restHR >= 35 && restHR <= 120 {
                 patch.restingHeartRate = Int(restHR)
             }
         }
 
-        if patch.todaySteps == nil, !todayMinutes.isEmpty {
-            let sumSteps = todayMinutes.compactMap(\.steps).reduce(0, +)
-            if sumSteps > 0 { patch.todaySteps = sumSteps }
+        // 允许真实 0 步 / 0 卡 / 0 米（新一天清零后不再被 >0 拦截），并携带各字段真实覆盖时间戳
+        if patch.todaySteps == nil, !stepMinuteRecs.isEmpty {
+            patch.todaySteps = sumMinuteSteps
+            patch.stepsMeasuredAt = stepMinuteRecs.last.map { Date(timeIntervalSince1970: TimeInterval($0.0)) }
         }
-        if patch.activeCalories == nil, !todayMinutes.isEmpty {
-            let sumCal = todayMinutes.compactMap(\.activeCalories).reduce(0, +)
-            if sumCal > 0 { patch.activeCalories = sumCal }
+        if patch.activeCalories == nil, !calMinuteRecs.isEmpty {
+            patch.activeCalories = sumMinuteCals
+            patch.caloriesMeasuredAt = calMinuteRecs.last.map { Date(timeIntervalSince1970: TimeInterval($0.0)) }
+        }
+        let distRecs = todayMinutes.compactMap { r -> (UInt32, Int)? in
+            guard let v = r.distanceMeters else { return nil }
+            return (r.timestamp, v)
+        }
+        if !distRecs.isEmpty {
+            patch.distanceMeters = distRecs.reduce(0) { $0 + $1.1 }
+            patch.distanceMeasuredAt = distRecs.last.map { Date(timeIntervalSince1970: TimeInterval($0.0)) }
         }
 
-        // 仅使用今日分钟心率；不回退全历史，也不以低十分位冒充手表静息心率
-        let hrPoints = todayMinutes.compactMap(\.heartRate)
-        if !hrPoints.isEmpty {
-            patch.currentHeartRate = hrPoints.last
-            patch.heartRateHistory = Array(hrPoints.suffix(16))
+        // 仅使用今日分钟心率与今日手动心率测量，记录真实测量时间戳；不回退全历史
+        var timedHRs: [(ts: UInt32, hr: Int)] = todayMinutes.compactMap { rec in
+            guard let hr = rec.heartRate, (30...230).contains(hr) else { return nil }
+            return (rec.timestamp, hr)
+        }
+        for m in manuals where m.kind == .heartRate && m.timestamp >= todayStart && m.timestamp < nextDayStart && m.timestamp <= futureCap {
+            let iv = Int(m.value.rounded())
+            if (30...230).contains(iv) {
+                timedHRs.append((m.timestamp, iv))
+            }
+        }
+        timedHRs.sort { $0.ts < $1.ts }
+        if let latest = timedHRs.last {
+            patch.currentHeartRate = latest.hr
+            patch.currentHeartRateMeasuredAt = Date(timeIntervalSince1970: TimeInterval(latest.ts))
+            let tail = Array(timedHRs.suffix(16))
+            patch.heartRateHistory = tail.map(\.hr)
+            patch.timedHeartRatePoints = tail.map {
+                TimedHeartRatePoint(timestamp: Date(timeIntervalSince1970: TimeInterval($0.ts)), bpm: $0.hr)
+            }
         }
 
         if oxygen.hasValidData {
             patch.latestSpO2 = oxygen.latestFiltered ?? oxygen.filteredAverage
+            patch.latestSpO2MeasuredAt = latestSpO2MeasuredAt
             patch.minSpO2 = oxygen.filteredMin
             patch.maxSpO2 = oxygen.filteredMax
             let hist = oxygen.samples
@@ -1266,6 +1479,9 @@ enum HealthSignalRefinementEngine {
             }
         } else if let s = todaySummary, let avg = s.spo2Avg, avg >= 50 && avg <= 100 {
             patch.latestSpO2 = Int(avg)
+            let summaryTS = max(s.spo2MaxTs ?? 0, s.spo2MinTs ?? 0)
+            let ts = summaryTS >= todayStart && summaryTS <= futureCap ? summaryTS : s.fileID.timestamp
+            patch.latestSpO2MeasuredAt = Date(timeIntervalSince1970: TimeInterval(ts))
             patch.minSpO2 = s.spo2Min.map(Int.init) ?? Int(avg)
             patch.maxSpO2 = s.spo2Max.map(Int.init) ?? Int(avg)
         }
@@ -1306,19 +1522,34 @@ enum HealthSignalRefinementEngine {
         return patch
     }
 
-    private static func buildSleepNightSummary(from fusion: SleepFusionResult, now: Date) -> SleepNightSummary {
-        let segs = fusion.refinedSegments
-        let totalAsleep = fusion.isUnstagedOnly
-            ? (fusion.unstagedAsleepMinutes ?? max(1, Int((fusion.wakeTime.timeIntervalSince(fusion.bedTime) / 60.0).rounded())))
-            : segs.filter { $0.stage != .awake }.reduce(0) { $0 + $1.durationMinutes }
+    private static func buildSleepNightSummary(
+        from fusion: SleepFusionResult,
+        allFusions: [SleepFusionResult],
+        now: Date
+    ) -> SleepNightSummary {
+        // 默认忠实展示手表原厂分期 `originalSegments`，实验性边界裁剪仅作为可选对照存入 `experimentalAdjustedSegments`
+        let segs = fusion.originalSegments
+        let totalAsleep: Int = {
+            if !segs.isEmpty {
+                return segs.filter { $0.stage != .awake }.reduce(0) { $0 + $1.durationMinutes }
+            }
+            if let f = fusion.originalStats?.totalAsleepMinutes, f > 0 {
+                return f
+            }
+            if let u = fusion.unstagedAsleepMinutes, u > 0 {
+                return u
+            }
+            return 0
+        }()
         let awakeMins = segs.filter { $0.stage == .awake }.reduce(0) { $0 + $1.durationMinutes }
 
-        let durScore = min(50, max(12, Int((Double(totalAsleep) / 480.0 * 50.0).rounded())))
+        let scoreBasisMins = totalAsleep > 0 ? totalAsleep : Int((fusion.wakeTime.timeIntervalSince(fusion.bedTime) / 60.0).rounded())
+        let durScore = fusion.isBedWindowOnly ? 0 : min(50, max(12, Int((Double(scoreBasisMins) / 480.0 * 50.0).rounded())))
         let bedHour = Calendar.current.component(.hour, from: fusion.bedTime)
-        let bedScore = (bedHour >= 21 || bedHour <= 0) ? 28 : (bedHour == 1 ? 22 : 16)
-        let intScore = max(8, 20 - min(12, awakeMins / 5))
-        let totalScore = min(100, durScore + bedScore + intScore)
-        let grade = totalScore >= 85 ? "高" : (totalScore >= 70 ? "良" : "偏低")
+        let bedScore = fusion.isBedWindowOnly ? 0 : ((bedHour >= 21 || bedHour <= 0) ? 28 : (bedHour == 1 ? 22 : 16))
+        let intScore = fusion.isBedWindowOnly ? 0 : max(8, 20 - min(12, awakeMins / 5))
+        let totalScore = fusion.isBedWindowOnly ? 0 : min(100, durScore + bedScore + intScore)
+        let grade = fusion.isBedWindowOnly ? "窗口" : (totalScore >= 85 ? "高" : (totalScore >= 70 ? "良" : "偏低"))
 
         let fmt = DateFormatter()
         fmt.dateFormat = "HH:mm"
@@ -1326,7 +1557,17 @@ enum HealthSignalRefinementEngine {
 
         let cal = Calendar.current
         let dateLabel: String
-        if cal.isDate(fusion.wakeTime, inSameDayAs: now) || cal.isDateInYesterday(fusion.wakeTime) {
+        if fusion.isNap {
+            if cal.isDate(fusion.wakeTime, inSameDayAs: now) {
+                dateLabel = "今日小睡"
+            } else if cal.isDateInYesterday(fusion.wakeTime) {
+                dateLabel = "昨日小睡"
+            } else {
+                let df = DateFormatter()
+                df.dateFormat = "MM/dd"
+                dateLabel = "\(df.string(from: fusion.wakeTime)) 小睡"
+            }
+        } else if cal.isDate(fusion.wakeTime, inSameDayAs: now) || cal.isDateInYesterday(fusion.wakeTime) {
             dateLabel = "昨晚"
         } else {
             let df = DateFormatter()
@@ -1338,9 +1579,39 @@ enum HealthSignalRefinementEngine {
         let verifiedResp = fusion.respiratorySamples.filter(\.isVersionVerified).map { Double($0.breathsPerMinute) }
         let respBuckets = bucketIntoRangeBuckets(verifiedResp, bucketCount: 14)
 
+        // 构建多日真实 7 天睡眠柱状图与规律性数组（取最近 7 段非小睡主睡眠；若仅有小睡则取小睡）
+        let historyPool = allFusions.filter { !$0.isNap && !$0.isBedWindowOnly }
+        let chartSource = Array((historyPool.isEmpty ? allFusions : historyPool).prefix(7).reversed())
+        let weekdaySymbols = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        let weeklyBars: [WeeklySleepBar] = chartSource.enumerated().map { idx, item in
+            let mins: Int = {
+                if !item.originalSegments.isEmpty {
+                    return item.originalSegments.filter { $0.stage != .awake }.reduce(0) { $0 + $1.durationMinutes }
+                }
+                return item.originalStats?.totalAsleepMinutes ?? item.unstagedAsleepMinutes ?? 0
+            }()
+            let wdayIdx = max(0, min(6, cal.component(.weekday, from: item.wakeTime) - 1))
+            let hours = (Double(mins) / 60.0 * 10.0).rounded() / 10.0
+            return WeeklySleepBar(id: idx, weekdayLabel: weekdaySymbols[wdayIdx], hours: hours)
+        }
+        let consistencyHours = weeklyBars.map(\.hours)
+
+        let avgBedtimeText: String = {
+            let mainNights = historyPool.prefix(7)
+            guard !mainNights.isEmpty else { return bedText }
+            let totalMinutes = mainNights.reduce(0.0) { acc, item in
+                let h = cal.component(.hour, from: item.bedTime)
+                let m = cal.component(.minute, from: item.bedTime)
+                let shiftedH = h < 12 ? (h + 24) : h
+                return acc + Double(shiftedH * 60 + m)
+            }
+            let avgMin = Int((totalMinutes / Double(mainNights.count)).rounded()) % (24 * 60)
+            return String(format: "%02d:%02d", avgMin / 60, avgMin % 60)
+        }()
+
         return SleepNightSummary(
             id: UUID(),
-            title: "\(dateLabel)（K65 原始精算）",
+            title: "\(dateLabel)（手表原厂）",
             bedTime: fusion.bedTime,
             wakeTime: fusion.wakeTime,
             scoreBreakdown: SleepScoreBreakdown(
@@ -1355,23 +1626,134 @@ enum HealthSignalRefinementEngine {
                 commentary: "\(fusion.note) · \(fusion.oxygen.resolutionNote)"
             ),
             avgSpO2: fusion.oxygen.filteredAverage, // 缺失时保持 nil，绝不捏造 97%
-            avgBedtimeText: bedText,
+            avgBedtimeText: avgBedtimeText,
             lastBedtimeText: bedText,
             segments: segs,
             respiratoryBuckets: respBuckets,
             sleepHeartRateBuckets: hrBuckets,
-            bedtimeConsistencyHours: [Double(totalAsleep) / 60.0],
-            weeklyBars: [
-                WeeklySleepBar(id: 0, weekdayLabel: dateLabel, hours: (Double(totalAsleep) / 60.0 * 10.0).rounded() / 10.0)
-            ],
+            bedtimeConsistencyHours: consistencyHours,
+            weeklyBars: weeklyBars,
             unstagedAsleepMinutes: fusion.unstagedAsleepMinutes,
-            unstagedIntervals: fusion.isUnstagedOnly ? fusion.unstagedIntervals : nil
+            unstagedIntervals: (fusion.isUnstagedOnly && !fusion.isBedWindowOnly && !fusion.unstagedIntervals.isEmpty) ? fusion.unstagedIntervals : nil,
+            stableSessionKey: fusion.stableSessionKey,
+            source: .watchOriginal,
+            isNap: fusion.isNap,
+            isBedWindowOnly: fusion.isBedWindowOnly,
+            originalStats: fusion.originalStats,
+            experimentalAdjustedSegments: fusion.isExperimentalAdjusted ? fusion.refinedSegments : nil,
+            experimentalAdjustmentNote: fusion.experimentalAdjustmentNote,
+            sourceFileIDHex: fusion.sourceFileIDHex
         )
     }
 
     // MARK: - Math & Selection Helpers
 
-    private static func areSameSleepSession(
+    private static func mergeMinuteRecord(
+        _ old: ParsedDailyMinuteRecord,
+        with new: ParsedDailyMinuteRecord
+    ) -> ParsedDailyMinuteRecord {
+        ParsedDailyMinuteRecord(
+            timestamp: new.timestamp,
+            steps: new.steps ?? old.steps,
+            activeCalories: new.activeCalories ?? old.activeCalories,
+            activityLevel: new.activityLevel ?? old.activityLevel,
+            distanceMeters: new.distanceMeters ?? old.distanceMeters,
+            heartRate: new.heartRate ?? old.heartRate,
+            bodyEnergy: new.bodyEnergy ?? old.bodyEnergy,
+            spo2: new.spo2 ?? old.spo2,
+            stress: new.stress ?? old.stress
+        )
+    }
+
+    private static func buildAllSleepFusions(
+        sleepDetailsList: [ParsedSleepDetails],
+        sleepStagesList: [ParsedSleepStages],
+        dailyMinutes: [ParsedDailyMinuteRecord],
+        stageMapping: SleepStageEnumMapping
+    ) -> [SleepFusionResult] {
+        // 1. 按同类严格重叠规则对 SleepDetails 去重（绝不把 12:00-12:20 与 13:00-13:20 两个独立小睡误合并！）
+        var dedupDetails: [ParsedSleepDetails] = []
+        for item in sleepDetailsList where item.wakeupTime > item.bedTime {
+            if let idx = dedupDetails.firstIndex(where: {
+                areDuplicateSameTypeSleepRecords(
+                    bedA: TimeInterval($0.bedTime), wakeA: TimeInterval($0.wakeupTime),
+                    bedB: TimeInterval(item.bedTime), wakeB: TimeInterval(item.wakeupTime)
+                )
+            }) {
+                let prev = dedupDetails[idx]
+                let itemRichness = (item.stageSpans.isEmpty ? 0 : 1000) + item.hrSamples.count + item.spo2Samples.count + item.rrPackets.count
+                let prevRichness = (prev.stageSpans.isEmpty ? 0 : 1000) + prev.hrSamples.count + prev.spo2Samples.count + prev.rrPackets.count
+                if itemRichness > prevRichness || (itemRichness == prevRichness && item.wakeupTime >= prev.wakeupTime) {
+                    dedupDetails[idx] = item
+                }
+            } else {
+                dedupDetails.append(item)
+            }
+        }
+
+        // 2. 按同类严格重叠规则对 SleepStages 去重（过滤空占位文件，绝不误删独立小睡）
+        var dedupStages: [ParsedSleepStages] = []
+        for item in sleepStagesList where !item.isEmptyNoData && item.wakeupTime > item.bedTime {
+            if let idx = dedupStages.firstIndex(where: {
+                areDuplicateSameTypeSleepRecords(
+                    bedA: TimeInterval($0.bedTime), wakeA: TimeInterval($0.wakeupTime),
+                    bedB: TimeInterval(item.bedTime), wakeB: TimeInterval(item.wakeupTime)
+                )
+            }) {
+                let prev = dedupStages[idx]
+                if item.stageSpans.count > prev.stageSpans.count
+                    || (item.stageSpans.count == prev.stageSpans.count && item.wakeupTime >= prev.wakeupTime) {
+                    dedupStages[idx] = item
+                }
+            } else {
+                dedupStages.append(item)
+            }
+        }
+
+        // 3. 同夜跨文件配对融合，并保留所有未配对的独立 SleepStages 会话
+        var usedStageIndices: Set<Int> = []
+        var fusions: [SleepFusionResult] = []
+
+        for sd in dedupDetails {
+            var matchedStage: ParsedSleepStages? = nil
+            if let stIdx = dedupStages.indices.first(where: { idx in
+                !usedStageIndices.contains(idx) && areSameSleepSession(
+                    bedA: TimeInterval(sd.bedTime), wakeA: TimeInterval(sd.wakeupTime),
+                    bedB: TimeInterval(dedupStages[idx].bedTime), wakeB: TimeInterval(dedupStages[idx].wakeupTime)
+                )
+            }) {
+                usedStageIndices.insert(stIdx)
+                matchedStage = dedupStages[stIdx]
+            }
+            if let fusion = fuseSleep(
+                sleepDetails: sd,
+                sleepStages: matchedStage,
+                dailyMinutes: dailyMinutes,
+                stageMapping: stageMapping
+            ) {
+                fusions.append(fusion)
+            }
+        }
+
+        for (idx, st) in dedupStages.enumerated() where !usedStageIndices.contains(idx) {
+            if let fusion = fuseSleep(
+                sleepDetails: nil,
+                sleepStages: st,
+                dailyMinutes: dailyMinutes,
+                stageMapping: stageMapping
+            ) {
+                fusions.append(fusion)
+            }
+        }
+
+        return fusions.sorted { lhs, rhs in
+            if lhs.wakeTime != rhs.wakeTime { return lhs.wakeTime > rhs.wakeTime }
+            return lhs.bedTime > rhs.bedTime
+        }
+    }
+
+    /// 同类文件版本去重：必须存在真实时间重叠（>=50%）或起止几乎一致（<=5 分钟），绝不误并独立午睡！
+    static func areDuplicateSameTypeSleepRecords(
         bedA: TimeInterval, wakeA: TimeInterval,
         bedB: TimeInterval, wakeB: TimeInterval
     ) -> Bool {
@@ -1380,34 +1762,26 @@ enum HealthSignalRefinementEngine {
         let overlapEnd = min(wakeA, wakeB)
         let overlap = max(0.0, overlapEnd - overlapStart)
         let minDur = min(wakeA - bedA, wakeB - bedB)
-        if minDur > 0 && (overlap / minDur) >= 0.40 {
+        if overlap > 0 && minDur > 0 && (overlap / minDur) >= 0.50 {
             return true
         }
-        return abs(bedA - bedB) <= 7200 && abs(wakeA - wakeB) <= 7200
+        return abs(bedA - bedB) <= 300 && abs(wakeA - wakeB) <= 300
     }
 
-    private static func selectLatestSleepDetails(_ list: [ParsedSleepDetails]) -> ParsedSleepDetails? {
-        var byBed: [UInt32: ParsedSleepDetails] = [:]
-        for item in list {
-            if let prev = byBed[item.bedTime] {
-                if item.wakeupTime >= prev.wakeupTime { byBed[item.bedTime] = item }
-            } else {
-                byBed[item.bedTime] = item
-            }
+    /// 跨源/跨文件睡眠会话配对：要求真实时间重叠（>=40%）或起止误差 <=15 分钟（不再用 2 小时宽松差误并两个小睡）
+    static func areSameSleepSession(
+        bedA: TimeInterval, wakeA: TimeInterval,
+        bedB: TimeInterval, wakeB: TimeInterval
+    ) -> Bool {
+        guard wakeA > bedA, wakeB > bedB else { return false }
+        let overlapStart = max(bedA, bedB)
+        let overlapEnd = min(wakeA, wakeB)
+        let overlap = max(0.0, overlapEnd - overlapStart)
+        let minDur = min(wakeA - bedA, wakeB - bedB)
+        if overlap > 0 && minDur > 0 && (overlap / minDur) >= 0.40 {
+            return true
         }
-        return byBed.values.max { $0.wakeupTime < $1.wakeupTime }
-    }
-
-    private static func selectLatestSleepStages(_ list: [ParsedSleepStages]) -> ParsedSleepStages? {
-        var byBed: [UInt32: ParsedSleepStages] = [:]
-        for item in list where !item.isEmptyNoData {
-            if let prev = byBed[item.bedTime] {
-                if item.wakeupTime >= prev.wakeupTime { byBed[item.bedTime] = item }
-            } else {
-                byBed[item.bedTime] = item
-            }
-        }
-        return byBed.values.max { $0.wakeupTime < $1.wakeupTime }
+        return abs(bedA - bedB) <= 900 && abs(wakeA - wakeB) <= 900
     }
 
     /// R5 修复：入睡/醒来状态机严格配对并合并消除重叠区间，绝不重复累计或重叠写入 HealthKit

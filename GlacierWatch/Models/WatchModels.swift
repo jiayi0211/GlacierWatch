@@ -40,24 +40,74 @@ enum ControlSubTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-enum HealthDataSource: Equatable {
+enum HealthDataSource: String, Codable, Equatable {
+    case emptyWaitingSync
     case demoPreview
     case appleHealthHistory
+    case watchCached
     case watchBLELive
 
     var badgeText: String {
         switch self {
+        case .emptyWaitingSync: return "待同步"
         case .demoPreview: return "预览"
-        case .appleHealthHistory: return "健康实测"
+        case .appleHealthHistory: return "健康历史"
+        case .watchCached: return "手表缓存"
         case .watchBLELive: return "手表实时"
         }
     }
 
     var descriptionText: String {
         switch self {
-        case .demoPreview: return "本地预览数据 · 点一键同步可直拉手表与健康实测"
-        case .appleHealthHistory: return "已接入 Apple 健康真实历史（驱动身体电量与负荷）"
-        case .watchBLELive: return "Redmi Watch 2 加密蓝牙直连实时数据"
+        case .emptyWaitingSync: return "尚未同步手表健康数据 · 点击「一键同步手表」拉取真机记录"
+        case .demoPreview: return "预览模式（不含真机健康数据）"
+        case .appleHealthHistory: return "已接入 Apple 健康历史记录（非手表直拉）"
+        case .watchCached: return "Redmi Watch 2 本地已验证缓存 · 连接手表后自动刷新"
+        case .watchBLELive: return "Redmi Watch 2 加密蓝牙直连同步数据"
+        }
+    }
+}
+
+/// 睡眠同步真实诊断状态（严格区分同步中、已取得、表内无睡眠文件、格式未支持、失败，绝不以假数据冒充）
+enum SleepSyncStatus: Equatable {
+    case idle
+    case syncing(detail: String)
+    case synced(nightCount: Int, latestLabel: String)
+    case noSleepFilesOnWatch(hint: String)
+    case unsupportedFormat(versions: [String])
+    case failed(reason: String)
+
+    var titleText: String {
+        switch self {
+        case .idle:
+            return "尚未同步手表睡眠"
+        case .syncing(let detail):
+            return detail
+        case .synced(let count, let label):
+            return "已同步 \(count) 段手表睡眠 · 最新 \(label)"
+        case .noSleepFilesOnWatch:
+            return "手表暂未返回新的睡眠文件"
+        case .unsupportedFormat(let versions):
+            return "已下载睡眠文件，但固件格式待适配 (\(versions.joined(separator: ", ")))"
+        case .failed(let reason):
+            return "睡眠同步未完成：\(reason)"
+        }
+    }
+
+    var detailHint: String {
+        switch self {
+        case .idle:
+            return "点击下方「一键同步手表」拉取 0xFE95/0x0053 原始睡眠与体征文件。"
+        case .syncing:
+            return "正在经 0xFE95/0x0053 无损通道拉取并核验原始二进制文件，请保持手表在蓝牙范围内…"
+        case .synced:
+            return "默认忠实展示 Redmi Watch 2 原厂记录时长与分期，未做隐式篡改。"
+        case .noSleepFilesOnWatch(let hint):
+            return hint
+        case .unsupportedFormat:
+            return "原始二进制文件已无损归档在本机，请前往「协议实验室」导出脱敏样本以便补齐该版本解析器。"
+        case .failed:
+            return "请确认手表已连接蓝牙且未在小米运动健康中并发同步，稍后重试。"
         }
     }
 }

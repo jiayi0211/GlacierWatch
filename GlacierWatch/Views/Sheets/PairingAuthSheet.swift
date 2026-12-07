@@ -15,7 +15,7 @@ struct PairingAuthSheet: View {
                     footer: Text("手表已连在系统蓝牙时不会发广播：直接点「取回系统已连手表」即可从 iOS 共享 GATT 池零断连接入，绝不解绑，2 张 NFC 交通卡 100% 安全。")
                 ) {
                     Button {
-                        let count = app.ble.retrieveSystemConnectedWatches()
+                        let count = app.ble.retrieveSystemConnectedWatches().count
                         if count > 0 {
                             app.showToast("已取回 \(count) 台系统已连设备，点击下方即可连接", icon: "checkmark.circle.fill")
                         } else {

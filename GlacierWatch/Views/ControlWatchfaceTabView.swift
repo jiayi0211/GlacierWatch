@@ -467,7 +467,7 @@ struct ControlWatchfaceTabView: View {
                                 heartRate: app.dailySnapshot.currentHeartRate,
                                 steps: app.dailySnapshot.todaySteps,
                                 weatherText: "\(Int(app.weather.currentWeather.temperatureC.rounded()))°",
-                                sleepDurationText: app.activeSleepNight.compactDuration
+                                sleepDurationText: app.activeSleepNight?.compactDuration ?? "--"
                             )
                             .frame(width: 104, height: 128)
                             .scaleEffect(56.0 / 104.0)

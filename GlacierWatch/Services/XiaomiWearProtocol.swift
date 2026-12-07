@@ -96,8 +96,9 @@ enum XiaomiParsedEvent: Equatable {
     case quietModeStatus(enabled: Bool, mode: Int, status: Int?)
     case alarmList([WatchAlarm])
     case alarmActionAck(subtype: Int, ackId: Int?, status: Int?)
-    case realTimeStats(steps: Int?, calories: Int?, heartRate: Int?, standingHours: Int?, distanceMeters: Int?)
+    case realTimeStats(steps: Int?, calories: Int?, heartRate: Int?, standingHours: Int?, distanceMeters: Int?, isWorkoutScope: Bool)
     case activityFileList(subtype: Int, ids: [WatchFileID], status: Int?, isMalformed: Bool)
+    case activityFileRequestAck(status: Int?)
     case findPhoneRequest(start: Bool)
     case callControlFromWatch(subtype: Int)
     case ignoredNotificationIconQuery(packageName: String)
@@ -1364,7 +1365,7 @@ enum XiaomiWearProtocol {
                 return .activityFileList(subtype: subtype, ids: [], status: status, isMalformed: true)
             }
         case (8, 3):
-            return .other(type: 8, subtype: 3, status: status, summary: "健康文件请求确认 (8,3)")
+            return .activityFileRequestAck(status: status)
         case (8, 47):
             if let health = fields.nested(10),
                let rt = health.nested(39) {
@@ -1373,7 +1374,8 @@ enum XiaomiWearProtocol {
                     calories: rt.int(2),
                     heartRate: rt.int(4),
                     standingHours: rt.int(6),
-                    distanceMeters: nil
+                    distanceMeters: rt.int(3),
+                    isWorkoutScope: false
                 )
             }
         case (8, 50):
@@ -1384,7 +1386,8 @@ enum XiaomiWearProtocol {
                     calories: ws.int(2),
                     heartRate: ws.int(1),
                     standingHours: nil,
-                    distanceMeters: ws.int(4)
+                    distanceMeters: ws.int(4),
+                    isWorkoutScope: true
                 )
             }
 

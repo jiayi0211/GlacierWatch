@@ -176,13 +176,15 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
         case idle
         case listingToday
         case listingPast
+        case planning
         case downloading(current: Int, total: Int, label: String)
+        case persisting(current: Int, total: Int, label: String)
         case completed(SyncReport)
         case failed(String)
 
         var isRunning: Bool {
             switch self {
-            case .listingToday, .listingPast, .downloading:
+            case .listingToday, .listingPast, .planning, .downloading, .persisting:
                 return true
             default:
                 return false
@@ -202,8 +204,12 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
                 return "正在获取今日健康文件清单 (8,1)…"
             case .listingPast:
                 return "正在获取历史健康文件清单 (8,2)…"
+            case .planning:
+                return "正在校验本地归档并计算增量同步计划…"
             case .downloading(let cur, let total, let label):
                 return "正在拉取 \(cur)/\(total)：\(label)"
+            case .persisting(let cur, let total, let label):
+                return "正在校验落盘 \(cur)/\(total)：\(label)"
             case .completed(let r):
                 if r.isPartialFailure {
                     return "部分完成：新存 \(r.newlyStoredSnapshots) · 复验 \(r.verifiedExistingSnapshots) · 未取得 \(r.skippedOrFailedFiles.count) · 落盘失败 \(r.storageFailures)"
@@ -216,6 +222,8 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
     }
 
     struct SyncReport: Equatable {
+        let transferID: UInt64
+        let sessionGeneration: UInt64?
         let discoveredCount: Int
         let requestedCount: Int
         let skippedSettled: Int
@@ -275,6 +283,8 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
     private var stepTimer: DispatchWorkItem?
     private var fileHardDeadlineTimer: DispatchWorkItem?
     private var generation: UInt64 = 0
+    private var currentAttemptID: UInt64 = 0
+    private var syncWaiters: [UUID: CheckedContinuation<SyncReport?, Never>] = [:]
 
     private let listTimeoutSeconds: TimeInterval = 6.0
     private let fileNoProgressTimeoutSeconds: TimeInterval = 8.0
@@ -330,10 +340,69 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
         requestTodayList()
     }
 
+    /// 可等待的完整 0053 同步入口（复用进行中任务，支持调用者任务取消时立即安全清理 waiter）
+    func syncAsync(
+        archive: RawHealthArchive,
+        deviceModel: String?,
+        firmwareVersion: String?,
+        sessionGeneration: UInt64? = nil,
+        pauseRealtimeStream: Bool = true
+    ) async -> SyncReport? {
+        if Task.isCancelled { return nil }
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                if Task.isCancelled {
+                    cont.resume(returning: nil)
+                    return
+                }
+                syncWaiters[waiterID] = cont
+                if !phase.isRunning {
+                    startSync(
+                        archive: archive,
+                        deviceModel: deviceModel,
+                        firmwareVersion: firmwareVersion,
+                        sessionGeneration: sessionGeneration,
+                        pauseRealtimeStream: pauseRealtimeStream
+                    )
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                if let cont = self?.syncWaiters.removeValue(forKey: waiterID) {
+                    cont.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private func resolveSyncWaiters(with report: SyncReport?) {
+        guard !syncWaiters.isEmpty else { return }
+        let waiters = Array(syncWaiters.values)
+        syncWaiters.removeAll()
+        for w in waiters {
+            w.resume(returning: report)
+        }
+    }
+
+    func handleFileRequestAck(status: Int?) {
+        guard phase.isDownloading, let target = currentTarget else { return }
+        guard let st = status, st != 0 else { return }
+        onLog?(.warn, "[0053同步] 手表拒绝 (8,3) 文件请求 \(target.humanLabel) (status=\(st))")
+        retryOrSkipCurrent(reason: "手表拒绝文件请求 status=\(st)")
+    }
+
+    func handleL1FrameAborted(reason: String) {
+        guard phase.isDownloading, currentTarget != nil else { return }
+        onLog?(.warn, "[0053同步] L1 0053 分片帧中止：\(reason)，立即进入重试/切换")
+        retryOrSkipCurrent(reason: "L1 帧中止(\(reason))")
+    }
+
     func cancel(reason: String? = nil) {
         let wasRunning = phase.isRunning
         cancelAllTimers()
         generation &+= 1
+        currentAttemptID &+= 1
         assembler.reset()
         onResetL1Channel?()
         queue.removeAll()
@@ -347,6 +416,7 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
                 phase = .idle
             }
         }
+        resolveSyncWaiters(with: nil)
     }
 
     func handleFileListResponse(subtype: Int, ids: [WatchFileID], status: Int? = nil, isMalformed: Bool = false) {
@@ -447,15 +517,18 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
 
             if isTargetMatch {
                 cancelAllTimers()
+                let idx = max(1, totalPlannedCount - queue.count)
+                phase = .persisting(current: idx, total: totalPlannedCount, label: requested.humanLabel)
             }
 
             let opGen = generation
+            let opAttempt = currentAttemptID
             let targetSnapshot = requested
             let archiveRef = activeArchive
             let devModel = deviceModel
             let fwVer = firmwareVersion
 
-            // R10 修复：归档写入交由 RawHealthArchive 后台串行队列执行，落盘结果返回主线程后校验代次再推进状态机
+            // R10 + P1-09/P1-10 修复：带 (generation, attemptID) 双重校验的后台持久化；非目标旁路文件仅归档，不从计划队列移除
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 var storedOK = true
@@ -473,7 +546,7 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
                             self.verifiedExistingCount += 1
                         }
                         self.savedFileIDs.append(file.fileID)
-                        let tag = stored.isNewSnapshot ? "新快照" : "已复验"
+                        let tag = isTargetMatch ? (stored.isNewSnapshot ? "新快照" : "已复验") : "旁路归档"
                         self.onLog?(.rx, "[0053同步] 已无损归档(\(tag)) \(file.fileID.humanLabel) (\(file.rawData.count)B, CRC OK\(file.isEmptyFile ? ", 空文件" : ""))")
                     } catch {
                         guard self.generation == opGen else { return }
@@ -485,7 +558,7 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
 
                 guard self.generation == opGen else { return }
                 if isTargetMatch {
-                    guard self.currentTarget == targetSnapshot else { return }
+                    guard self.currentAttemptID == opAttempt, self.currentTarget == targetSnapshot else { return }
                     if storedOK {
                         self.currentTarget = nil
                         self.currentRetryCount = 0
@@ -493,8 +566,6 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
                     } else {
                         self.retryOrSkipCurrent(reason: "原始文件落盘失败")
                     }
-                } else if storedOK {
-                    self.queue.removeAll { $0 == file.fileID }
                 }
             }
         }
@@ -545,6 +616,8 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
     }
 
     private func beginQueuedDownloads() {
+        guard phase == .listingPast || phase == .listingToday else { return }
+        phase = .planning
         var uniqueMap: [Data: WatchFileID] = [:]
         for fid in todayIDs + pastIDs {
             uniqueMap[fid.rawData] = fid
@@ -554,7 +627,7 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
 
         let opGen = generation
         let archiveRef = activeArchive
-        // R10 修复：同步计划的磁盘实体 SHA/CRC 校验在后台串行队列完成，不阻塞 MainActor
+        // R10 + P1-09 修复：前置切换 .planning 阻断重复 (8,2) 重入，在后台核验磁盘并计算增量计划
         Task { @MainActor [weak self] in
             guard let self else { return }
             let plan: RawHealthArchive.SyncPlan
@@ -563,7 +636,7 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
             } else {
                 plan = RawHealthArchive.SyncPlan(toFetch: mergedSorted, skippedSettled: [])
             }
-            guard self.generation == opGen else { return }
+            guard self.generation == opGen, self.phase == .planning else { return }
             self.queue = plan.toFetch
             self.totalPlannedCount = self.queue.count
             self.skippedSettledCount = plan.skippedSettled.count
@@ -581,6 +654,7 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
             return
         }
         let next = queue.removeFirst()
+        currentAttemptID &+= 1
         currentTarget = next
         currentRetryCount = 0
         let index = max(1, totalPlannedCount - queue.count)
@@ -621,6 +695,9 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
         }
         if currentRetryCount < maxFileRetries {
             currentRetryCount += 1
+            currentAttemptID &+= 1
+            let index = max(1, totalPlannedCount - queue.count)
+            phase = .downloading(current: index, total: totalPlannedCount, label: target.humanLabel)
             onLog?(.info, "[0053同步] 重试拉取 \(target.humanLabel) (第 \(currentRetryCount) 次，原因：\(reason))")
             onSendCommand?(XiaomiWearProtocol.buildActivityFileRequest(fileID: target))
             armFileNoProgressTimeout(for: target)
@@ -638,6 +715,8 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
         cancelAllTimers()
         releaseRealtimePauseIfNeeded()
         let report = SyncReport(
+            transferID: generation,
+            sessionGeneration: expectedSessionGeneration,
             discoveredCount: discoveredTotalCount,
             requestedCount: totalPlannedCount,
             skippedSettled: skippedSettledCount,
@@ -652,10 +731,20 @@ final class XiaomiActivityTransferCoordinator: ObservableObject {
             savedFileIDs: savedFileIDs,
             finishedAt: Date()
         )
+        let hadLiveWaiters = !syncWaiters.isEmpty
         phase = .completed(report)
         let statusTag = report.isPartialFailure ? "部分完成" : "完成"
         onLog?(.info, "[0053同步] \(statusTag)：发现 \(report.discoveredCount) 份，新存 \(report.newlyStoredSnapshots) / 复验 \(report.verifiedExistingSnapshots)，跳过已定型 \(report.skippedSettled)，未取得 \(report.skippedOrFailedFiles.count)，落盘失败 \(report.storageFailures)")
-        onSyncFinished?(report)
+        resolveSyncWaiters(with: report)
+        // 若有活跃 async 等待者，先让出一次主队列轮次供其通过 transferID 认领唯一收尾权；
+        // 若所有等待者均已取消（或为独立 startSync），onSyncFinished 兜底认领，保证每个 transferID 严格有且仅有 1 个收尾执行者！
+        if hadLiveWaiters {
+            DispatchQueue.main.async { [weak self] in
+                self?.onSyncFinished?(report)
+            }
+        } else {
+            onSyncFinished?(report)
+        }
     }
 
     private func releaseRealtimePauseIfNeeded() {

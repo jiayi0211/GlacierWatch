@@ -18,13 +18,32 @@ struct HealthSleepTabView: View {
                         // Quiet source telemetry line
                         HStack(spacing: 6) {
                             Circle()
-                                .fill(app.healthDataSource == .demoPreview ? Color.secondary : GlacierTheme.opticalBlue)
+                                .fill(sourceIndicatorColor)
                                 .frame(width: 5.5, height: 5.5)
-                            Text(app.healthDataSource.descriptionText)
+                            Text(app.activityTransfer.phase.isRunning ? app.activityTransfer.phase.statusText : app.healthDataSource.descriptionText)
                                 .font(.caption)
-                                .foregroundColor(.secondary)
+                                .foregroundColor(app.activityTransfer.phase.isRunning ? GlacierTheme.opticalBlue : .secondary)
                                 .lineLimit(1)
                             Spacer()
+                        }
+
+                        if let contention = app.ble.sessionContentionWarning {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundColor(.orange)
+                                Text(contention)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.orange.opacity(0.10))
+                            )
                         }
 
                         // Optical Refractive 3-Way Segmented Capsule (Glass on control, plain panels below)
@@ -76,20 +95,207 @@ struct HealthSleepTabView: View {
         }
     }
 
+    private var sourceIndicatorColor: Color {
+        switch app.healthDataSource {
+        case .watchBLELive: return GlacierTheme.mint
+        case .watchCached, .appleHealthHistory: return GlacierTheme.opticalBlue
+        case .emptyWaitingSync, .demoPreview: return .secondary
+        }
+    }
+
     // MARK: - 1. 睡眠评分与夜间架构
 
+    @ViewBuilder
     private var sleepSection: some View {
-        let night = app.activeSleepNight
+        if let night = app.activeSleepNight {
+            populatedSleepSection(night: night)
+        } else {
+            emptySleepSection
+        }
+    }
+
+    private var emptySleepSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: app.activityTransfer.phase.isRunning ? "arrow.triangle.2.circlepath" : "moon.zzz")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundColor(GlacierTheme.opticalBlue)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(app.sleepSyncStatus.titleText)
+                        .font(.headline.weight(.semibold))
+                        .foregroundColor(.primary)
+                    Text(app.activityTransfer.phase.isRunning ? app.activityTransfer.phase.statusText : app.sleepSyncStatus.detailHint)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    app.syncAllFromWatchNow()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 12, weight: .bold))
+                        Text(app.isSyncingBLE ? "正在同步手表…" : "立即同步手表睡眠")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundColor(scheme == .dark ? .black : .white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(
+                        Capsule()
+                            .fill(scheme == .dark ? Color.white : Color(red: 0.08, green: 0.09, blue: 0.12))
+                    )
+                }
+                .buttonStyle(ApplePressButtonStyle())
+                .disabled(app.isSyncingBLE)
+
+                Button {
+                    app.triggerAppleHealthRead()
+                } label: {
+                    Text("读 Apple 健康")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(GlacierTheme.opticalBlue)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(
+                            Capsule()
+                                .fill(GlacierTheme.opticalBlue.opacity(0.12))
+                        )
+                }
+                .buttonStyle(ApplePressButtonStyle())
+                .disabled(app.isReadingHealthKit)
+            }
+
+            #if ENABLE_PROTOCOL_LAB
+            if case .unsupportedFormat = app.sleepSyncStatus {
+                Button {
+                    app.showLabSheet = true
+                } label: {
+                    Label("前往协议实验室导出脱敏睡眠样本", systemImage: "terminal")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(GlacierTheme.opticalBlue)
+                }
+            }
+            #endif
+        }
+        .skyGlassCard(cornerRadius: 22, padding: 18)
+    }
+
+    private func populatedSleepSection(night: SleepNightSummary) -> some View {
         let sb = night.scoreBreakdown
+        let useExperimental = app.showExperimentalSleepRefinement && night.experimentalAdjustedSegments != nil
+        let displayNight: SleepNightSummary = {
+            guard useExperimental, let expSegs = night.experimentalAdjustedSegments else { return night }
+            return SleepNightSummary(
+                id: night.id,
+                title: night.title,
+                bedTime: expSegs.first?.start ?? night.bedTime,
+                wakeTime: expSegs.map(\.end).max() ?? night.wakeTime,
+                scoreBreakdown: night.scoreBreakdown,
+                avgSpO2: night.avgSpO2,
+                avgBedtimeText: night.avgBedtimeText,
+                lastBedtimeText: night.lastBedtimeText,
+                segments: expSegs,
+                respiratoryBuckets: night.respiratoryBuckets,
+                sleepHeartRateBuckets: night.sleepHeartRateBuckets,
+                bedtimeConsistencyHours: night.bedtimeConsistencyHours,
+                weeklyBars: night.weeklyBars,
+                unstagedAsleepMinutes: night.unstagedAsleepMinutes,
+                unstagedIntervals: night.unstagedIntervals,
+                stableSessionKey: night.stableSessionKey,
+                source: .watchRefined,
+                isNap: night.isNap,
+                isBedWindowOnly: night.isBedWindowOnly,
+                originalStats: night.originalStats,
+                experimentalAdjustedSegments: night.experimentalAdjustedSegments,
+                experimentalAdjustmentNote: night.experimentalAdjustmentNote,
+                sourceFileIDHex: night.sourceFileIDHex
+            )
+        }()
+
+        let hrDomain: (Double, Double) = {
+            let lo = night.sleepHeartRateBuckets.map(\.minVal).min() ?? 48
+            let hi = night.sleepHeartRateBuckets.map(\.maxVal).max() ?? 88
+            return (max(35, floor(lo - 5)), min(140, ceil(hi + 5)))
+        }()
+
+        let respDomain: (Double, Double) = {
+            let lo = night.respiratoryBuckets.map(\.minVal).min() ?? 10
+            let hi = night.respiratoryBuckets.map(\.maxVal).max() ?? 22
+            return (max(6, floor(lo - 2)), min(35, ceil(hi + 2)))
+        }()
+
+        let transferBannerReason: String? = {
+            if let reason = app.lastTransferFailureReason { return reason }
+            if case .failed(let reason) = app.sleepSyncStatus { return reason }
+            return nil
+        }()
 
         return VStack(spacing: 13) {
-            // 1.1 Sleep Score 60-Tick Optical Dial Instrument (Zero duplicate score numbers)
+            if let reason = transferBannerReason {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                    Text("最近一次同步异常：\(reason)（下方展示本地已保留记录）")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.orange.opacity(0.10))
+                )
+            }
+
+            // 1.0 Multi-night & Nap Selector Pills (only shown when >1 sessions synced)
+            if app.sleepNights.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(app.sleepNights) { item in
+                            let isSelected = item.id == night.id
+                            Button {
+                                selectedSegment = nil
+                                app.selectSleepNight(item)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text(item.title.replacingOccurrences(of: "（手表原厂）", with: ""))
+                                        .font(.caption.weight(.semibold))
+                                    Text(item.compactDuration)
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .opacity(0.85)
+                                }
+                                .foregroundColor(isSelected ? .white : .primary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6.5)
+                                .background(
+                                    Capsule()
+                                        .fill(isSelected ? GlacierTheme.opticalBlue : GlacierTheme.cardFill(scheme))
+                                        .overlay(
+                                            Capsule().stroke(isSelected ? Color.clear : GlacierTheme.hairlineBorder(scheme), lineWidth: 0.7)
+                                        )
+                                )
+                            }
+                            .buttonStyle(ApplePressButtonStyle())
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            // 1.1 Sleep Score 60-Tick Optical Dial Instrument
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .center, spacing: 16) {
                     DampedTickDialView(
-                        progress: Double(sb.totalScore) / 100.0,
-                        valueText: "\(sb.totalScore)",
-                        labelText: "SLEEP SCORE",
+                        progress: night.isBedWindowOnly ? 0 : Double(sb.totalScore) / 100.0,
+                        valueText: night.isBedWindowOnly ? "--" : "\(sb.totalScore)",
+                        labelText: "GLACIER SCORE",
                         accent: GlacierTheme.opticalBlue,
                         size: 118
                     )
@@ -99,6 +305,12 @@ struct HealthSleepTabView: View {
                             Text(sb.gradeText)
                                 .font(.title3.weight(.semibold))
                                 .foregroundColor(.primary)
+                            Text(night.source.badgeLabel)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(GlacierTheme.opticalBlue)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(GlacierTheme.opticalBlue.opacity(0.12)))
                             Spacer()
                             Text(night.compactDuration)
                                 .font(.system(size: 13, weight: .semibold, design: .monospaced))
@@ -117,7 +329,7 @@ struct HealthSleepTabView: View {
 
                 Divider().opacity(0.45)
 
-                Text(sb.commentary)
+                Text("\(night.axisStartText)–\(night.axisEndText) · GlacierWatch 评估：\(sb.commentary)")
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
@@ -126,14 +338,22 @@ struct HealthSleepTabView: View {
             // 1.2 Sleep Stages Optical Ribbon Timeline
             VStack(alignment: .leading, spacing: 11) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("睡眠分期轨迹")
+                    Text(displayNight.isNap ? "小睡轨迹" : "睡眠分期轨迹")
                         .font(.subheadline.weight(.semibold))
                         .foregroundColor(.primary)
                     Spacer()
-                    Text(night.formattedDuration)
+                    Text(displayNight.formattedDuration)
                         .font(.caption.weight(.medium))
                         .monospacedDigit()
                         .foregroundColor(.secondary)
+                    if night.experimentalAdjustedSegments != nil {
+                        Button(useExperimental ? "切回原厂" : "边界对照") {
+                            selectedSegment = nil
+                            app.showExperimentalSleepRefinement.toggle()
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(GlacierTheme.opticalBlue)
+                    }
                     #if ENABLE_PROTOCOL_LAB
                     if !app.stageMapping.isHardwareVerified {
                         Button("校准") { app.showLabSheet = true }
@@ -143,7 +363,48 @@ struct HealthSleepTabView: View {
                     #endif
                 }
 
-                AppleSleepRibbonChartView(night: night, selectedSegment: $selectedSegment)
+                if let expNote = night.experimentalAdjustmentNote, useExperimental {
+                    Text(expNote)
+                        .font(.caption2)
+                        .foregroundColor(GlacierTheme.opticalBlue)
+                }
+
+                if !displayNight.segments.isEmpty {
+                    AppleSleepRibbonChartView(night: displayNight, selectedSegment: $selectedSegment)
+                } else if displayNight.isBedWindowOnly {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("仅含就寝窗口：\(displayNight.axisStartText) – \(displayNight.axisEndText)（\(displayNight.formattedDuration)）")
+                            .font(.footnote.weight(.medium))
+                        Text("手表原始文件未附带四分期或已睡时长，本页面按实标注为就寝窗口，不捏造浅睡分期且不写入 Apple 健康。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.secondary.opacity(0.08))
+                    )
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("未分期睡眠记录：\(displayNight.axisStartText) – \(displayNight.axisEndText) · \(displayNight.formattedDuration)")
+                            .font(.footnote.weight(.medium))
+                        if let stats = displayNight.originalStats {
+                            Text("来源：\(stats.sourceLabel)")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        Text("原始文件仅含入睡/起床时间或总时长，未捏造深睡/浅睡/REM 曲线。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.secondary.opacity(0.08))
+                    )
+                }
             }
             .glacierCard(cornerRadius: 22, padding: 16)
 
@@ -153,18 +414,30 @@ struct HealthSleepTabView: View {
                     Text("夜间心率区间")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text("\(night.sleepMinHR)–\(night.sleepMaxHR) bpm")
-                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.primary)
+                    if let minHR = night.sleepMinHR, let maxHR = night.sleepMaxHR {
+                        Text("\(minHR)–\(maxHR) bpm")
+                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.primary)
+                    } else {
+                        Text("--")
+                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
                 }
-                RangeCapsulesChartView(
-                    buckets: night.sleepHeartRateBuckets,
-                    minDomain: 52,
-                    maxDomain: 88,
-                    colorProvider: { _ in GlacierTheme.opticalBlue },
-                    axisStart: "00:30",
-                    axisEnd: "07:26"
-                )
+                if night.hasHeartRateData {
+                    RangeCapsulesChartView(
+                        buckets: night.sleepHeartRateBuckets,
+                        minDomain: hrDomain.0,
+                        maxDomain: hrDomain.1,
+                        colorProvider: { _ in GlacierTheme.opticalBlue },
+                        axisStart: night.axisStartText,
+                        axisEnd: night.axisEndText
+                    )
+                } else {
+                    Text("本次睡眠文件未包含连续心率采样")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
             }
             .glacierCard(cornerRadius: 20, padding: 15)
 
@@ -173,25 +446,37 @@ struct HealthSleepTabView: View {
                     Text("夜间呼吸频率")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text("\(night.respMin)–\(night.respMax) 次/分")
-                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.primary)
+                    if let minR = night.respMin, let maxR = night.respMax {
+                        Text("\(minR)–\(maxR) 次/分")
+                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.primary)
+                    } else {
+                        Text("--")
+                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
                 }
-                RangeCapsulesChartView(
-                    buckets: night.respiratoryBuckets,
-                    minDomain: 10,
-                    maxDomain: 21,
-                    colorProvider: { _ in GlacierTheme.opticalCyan },
-                    axisStart: "00:30",
-                    axisEnd: "07:26"
-                )
+                if night.hasRespiratoryData {
+                    RangeCapsulesChartView(
+                        buckets: night.respiratoryBuckets,
+                        minDomain: respDomain.0,
+                        maxDomain: respDomain.1,
+                        colorProvider: { _ in GlacierTheme.opticalCyan },
+                        axisStart: night.axisStartText,
+                        axisEnd: night.axisEndText
+                    )
+                } else {
+                    Text("本次睡眠文件未包含经校验的夜间呼吸频率采样")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
             }
             .glacierCard(cornerRadius: 20, padding: 15)
 
             // 1.4 Bedtime Consistency & 7-Day Average
             VStack(alignment: .leading, spacing: 11) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("就寝规律与 7 日均值")
+                    Text("就寝规律与近期趋势")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     Text("均值 \(SleepNightSummary.formatMinutes(night.weeklyAverageMinutes))")
@@ -214,7 +499,7 @@ struct HealthSleepTabView: View {
                         .frame(width: 0.7, height: 28)
                     Spacer()
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text("昨晚就寝")
+                        Text("本次就寝")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                         Text(night.lastBedtimeText)
@@ -375,7 +660,7 @@ struct HealthSleepTabView: View {
                     Text("全天压力波动")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text("均值 \(s.averageStress) · \(s.gradeText)")
+                    Text(s.averageStress > 0 ? "均值 \(s.averageStress) · \(s.gradeText)" : "暂无压力记录")
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .foregroundColor(.secondary)
                 }
@@ -522,7 +807,7 @@ struct HealthSleepTabView: View {
                     Text("核心体征档案")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text("VO₂ \(String(format: "%.1f", snap.vo2Max))")
+                    Text(snap.vo2Max > 0 ? "VO₂ \(String(format: "%.1f", snap.vo2Max))" : "VO₂ --")
                         .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                         .foregroundColor(GlacierTheme.opticalBlue)
                 }
@@ -547,7 +832,21 @@ struct HealthSleepTabView: View {
                     value: snap.latestSpO2 > 0 ? "\(snap.latestSpO2)%" : "--"
                 )
                 Divider().opacity(0.40)
-                vitalSpecRow(title: "睡眠呼吸频率", sub: "区间 \(app.activeSleepNight.respMin)–\(app.activeSleepNight.respMax) 次/分", value: String(format: "%.1f 次/分", app.activeSleepNight.averageRespRate))
+                vitalSpecRow(
+                    title: "睡眠呼吸频率",
+                    sub: {
+                        if let night = app.activeSleepNight, let rMin = night.respMin, let rMax = night.respMax {
+                            return "区间 \(rMin)–\(rMax) 次/分"
+                        }
+                        return "暂无经校验的睡眠呼吸记录"
+                    }(),
+                    value: {
+                        if let avg = app.activeSleepNight?.averageRespRateOptional {
+                            return String(format: "%.1f 次/分", avg)
+                        }
+                        return "--"
+                    }()
+                )
                 Divider().opacity(0.40)
                 vitalSpecRow(
                     title: "最近运动 · \(snap.latestWorkout.title)",

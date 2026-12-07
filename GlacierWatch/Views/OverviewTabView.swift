@@ -107,8 +107,9 @@ struct OverviewTabView: View {
         if app.ble.connectionPhase.isLiveConnected { return GlacierTheme.opticalCyan }
         switch app.healthDataSource {
         case .watchBLELive: return GlacierTheme.mint
-        case .appleHealthHistory: return GlacierTheme.opticalBlue
-        case .demoPreview: return .secondary
+        case .watchCached: return GlacierTheme.opticalBlue
+        case .appleHealthHistory: return GlacierTheme.opticalCyan
+        case .emptyWaitingSync, .demoPreview: return .secondary
         }
     }
 
@@ -143,7 +144,7 @@ struct OverviewTabView: View {
                                 .font(.system(size: 9.5, weight: .bold))
                                 .foregroundColor(GlacierTheme.mint)
                         }
-                        Text("\(app.dailySnapshot.batteryPercent)%")
+                        Text(app.dailySnapshot.hasRealBatteryTelemetry ? "\(app.dailySnapshot.batteryPercent)%" : "--")
                             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                             .foregroundColor(app.ble.hardwareInfo.isCharging ? GlacierTheme.mint : .secondary)
                     }
@@ -184,7 +185,7 @@ struct OverviewTabView: View {
 
     // MARK: - 1. Open Editorial Hardware Stage (Zero Box Clutter)
 
-    private func openWatchStage(night: SleepNightSummary, battery: BodyBatterySummary) -> some View {
+    private func openWatchStage(night: SleepNightSummary?, battery: BodyBatterySummary) -> some View {
         VStack(spacing: 10) {
             HStack(alignment: .center, spacing: 6) {
                 // Left Telemetry Flank: Body Battery
@@ -193,7 +194,7 @@ struct OverviewTabView: View {
                         Text("身体电量")
                             .font(.caption.weight(.medium))
                             .foregroundColor(.secondary)
-                        Text("\(battery.currentLevel)")
+                        Text(app.dailySnapshot.hasAnyRealHealthMetric || night?.hasSleepEvidence == true ? "\(battery.currentLevel)" : "--")
                             .font(.system(size: 40, weight: .light, design: .default))
                             .monospacedDigit()
                             .foregroundColor(.primary)
@@ -215,7 +216,7 @@ struct OverviewTabView: View {
                     heartRate: app.dailySnapshot.currentHeartRate,
                     steps: app.dailySnapshot.todaySteps,
                     weatherText: "\(Int(app.weather.currentWeather.temperatureC.rounded()))°",
-                    sleepDurationText: night.compactDuration,
+                    sleepDurationText: night?.compactDuration ?? "--",
                     onTap: { app.cycleWatchFace() }
                 )
 
@@ -230,13 +231,13 @@ struct OverviewTabView: View {
                                 .font(.system(size: 40, weight: .light, design: .default))
                                 .monospacedDigit()
                                 .foregroundColor(.primary)
-                            if app.dailySnapshot.todaySteps >= 1000 {
+                            if (app.dailySnapshot.hasRealSteps || app.dailySnapshot.todaySteps > 0) && app.dailySnapshot.todaySteps >= 1000 {
                                 Text("k")
                                     .font(.callout.weight(.regular))
                                     .foregroundColor(.secondary)
                             }
                         }
-                        Text("目标 \(Int((app.dailySnapshot.stepProgress * 100).rounded()))%")
+                        Text(app.dailySnapshot.hasRealSteps ? "目标 \(Int((app.dailySnapshot.stepProgress * 100).rounded()))%" : "待同步")
                             .font(.caption2.weight(.medium))
                             .monospacedDigit()
                             .foregroundColor(.secondary)
@@ -249,9 +250,9 @@ struct OverviewTabView: View {
 
             // Subtle calibrated telemetry footer under watch
             HStack(spacing: 6) {
-                Text(app.lastSyncText)
+                Text(app.activityTransfer.phase.isRunning ? app.activityTransfer.phase.statusText : app.lastSyncText)
                     .font(.caption2)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(app.activityTransfer.phase.isRunning ? GlacierTheme.opticalBlue : .secondary)
                     .lineLimit(1)
                 Spacer()
                 Button { app.cycleWatchFace() } label: {
@@ -267,17 +268,36 @@ struct OverviewTabView: View {
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 4)
+
+            if let contention = app.ble.sessionContentionWarning {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                    Text(contention)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.orange.opacity(0.10))
+                )
+            }
         }
     }
 
     // MARK: - 2. Signature Optical Instrument Deck (Damped 60-Tick Dial)
 
-    private func recoveryInstrumentCard(night: SleepNightSummary, recovery: RecoveryStrainSummary, load: TrainingLoadSummary) -> some View {
+    private func recoveryInstrumentCard(night: SleepNightSummary?, recovery: RecoveryStrainSummary, load: TrainingLoadSummary) -> some View {
         HStack(alignment: .center, spacing: 16) {
             // Left: Precision 60-tick Damped Dial with refractive sapphire bead
             DampedTickDialView(
                 progress: Double(recovery.recoveryPercent) / 100.0,
-                valueText: "\(recovery.recoveryPercent)%",
+                valueText: (night?.hasSleepEvidence == true || app.dailySnapshot.stress.hrvSDNNMs > 0 || app.dailySnapshot.restingHeartRate > 0) ? "\(recovery.recoveryPercent)%" : "--",
                 labelText: "RECOVERY",
                 accent: GlacierTheme.opticalBlue,
                 size: 118
@@ -296,9 +316,17 @@ struct OverviewTabView: View {
                 }
 
                 VStack(spacing: 7) {
-                    telemetryLine(label: "睡眠评分", value: "\(night.score)", unit: "/100")
+                    telemetryLine(
+                        label: "睡眠评分",
+                        value: night.map { $0.isBedWindowOnly ? "窗口" : "\($0.score)" } ?? "--",
+                        unit: (night != nil && night?.isBedWindowOnly == false) ? "/100" : ""
+                    )
                     Divider().opacity(0.45)
-                    telemetryLine(label: "当前心率", value: "\(app.dailySnapshot.currentHeartRate)", unit: "bpm")
+                    telemetryLine(
+                        label: "当前心率",
+                        value: app.dailySnapshot.currentHeartRate > 0 ? "\(app.dailySnapshot.currentHeartRate)" : "--",
+                        unit: "bpm"
+                    )
                     Divider().opacity(0.45)
                     telemetryLine(label: "7/28 负荷比", value: String(format: "%.2f", load.acwrRatio), unit: load.statusLabel)
                 }
@@ -436,7 +464,7 @@ struct OverviewTabView: View {
 
     // MARK: - 4. Precision 2-Column Telemetry Pair
 
-    private func sleepInstrumentCard(night: SleepNightSummary) -> some View {
+    private func sleepInstrumentCard(night: SleepNightSummary?) -> some View {
         Button { app.jumpToHealth(.sleep) } label: {
             VStack(alignment: .leading, spacing: 11) {
                 HStack {
@@ -444,39 +472,74 @@ struct OverviewTabView: View {
                         .font(.footnote.weight(.semibold))
                         .foregroundColor(.primary)
                     Spacer()
-                    Text("\(night.score) 分")
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundColor(GlacierTheme.opticalBlue)
-                }
-
-                // Dual-track horizontal sleep proportion bar
-                GeometryReader { geo in
-                    let total = Double(max(1, night.totalAsleepMinutes + night.minutes(for: .awake)))
-                    HStack(spacing: 2) {
-                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                            .fill(GlacierTheme.stageDeep)
-                            .frame(width: max(4, geo.size.width * CGFloat(Double(night.minutes(for: .deep)) / total)))
-                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                            .fill(GlacierTheme.stageCore)
-                            .frame(width: max(4, geo.size.width * CGFloat(Double(night.minutes(for: .core)) / total)))
-                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                            .fill(GlacierTheme.stageREM)
-                            .frame(width: max(4, geo.size.width * CGFloat(Double(night.minutes(for: .rem)) / total)))
-                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                            .fill(GlacierTheme.stageAwake.opacity(0.85))
+                    if let night {
+                        Text(night.isBedWindowOnly ? "就寝窗口" : "\(night.score) 分")
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundColor(GlacierTheme.opticalBlue)
+                    } else {
+                        Text("待同步")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.secondary)
                     }
                 }
-                .frame(height: 6)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(night.compactDuration)
-                        .font(.system(size: 20, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundColor(.primary)
-                    Text("深睡 \(SleepNightSummary.formatMinutes(night.minutes(for: .deep))) · REM \(SleepNightSummary.formatMinutes(night.minutes(for: .rem)))")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
+                if let night {
+                    if !night.segments.isEmpty {
+                        GeometryReader { geo in
+                            let total = Double(max(1, night.totalAsleepMinutes + night.minutes(for: .awake)))
+                            HStack(spacing: 2) {
+                                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                    .fill(GlacierTheme.stageDeep)
+                                    .frame(width: max(4, geo.size.width * CGFloat(Double(night.minutes(for: .deep)) / total)))
+                                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                    .fill(GlacierTheme.stageCore)
+                                    .frame(width: max(4, geo.size.width * CGFloat(Double(night.minutes(for: .core)) / total)))
+                                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                    .fill(GlacierTheme.stageREM)
+                                    .frame(width: max(4, geo.size.width * CGFloat(Double(night.minutes(for: .rem)) / total)))
+                                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                    .fill(GlacierTheme.stageAwake.opacity(0.85))
+                            }
+                        }
+                        .frame(height: 6)
+                    } else {
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(GlacierTheme.opticalBlue.opacity(0.35))
+                            .frame(height: 6)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(night.compactDuration)
+                            .font(.system(size: 20, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundColor(.primary)
+                        if !night.segments.isEmpty {
+                            Text("深睡 \(SleepNightSummary.formatMinutes(night.minutes(for: .deep))) · REM \(SleepNightSummary.formatMinutes(night.minutes(for: .rem)))")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            Text("\(night.axisStartText)–\(night.axisEndText) · \(night.source.badgeLabel)")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                } else {
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(Color.secondary.opacity(0.16))
+                        .frame(height: 6)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("--")
+                            .font(.system(size: 20, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundColor(.secondary)
+                        Text(app.sleepSyncStatus.titleText)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -487,6 +550,9 @@ struct OverviewTabView: View {
 
     private func vitalsInstrumentCard(battery: BodyBatterySummary, radar: AnomalyRadarSummary) -> some View {
         let statusTint: Color = radar.flaggedCount == 0 ? GlacierTheme.mint : (radar.flaggedCount == 1 ? .orange : GlacierTheme.heartRed)
+        let hrvText = app.dailySnapshot.stress.hrvSDNNMs > 0 ? "HRV \(Int(app.dailySnapshot.stress.hrvSDNNMs.rounded())) ms" : "HRV --"
+        let spo2Text = app.dailySnapshot.latestSpO2 > 0 ? "血氧 \(app.dailySnapshot.latestSpO2)%" : "血氧 --"
+        let vo2Text = app.dailySnapshot.vo2Max > 0 ? String(format: "VO₂ %.1f", app.dailySnapshot.vo2Max) : "VO₂ --"
 
         return Button { app.jumpToHealth(.vitals) } label: {
             VStack(alignment: .leading, spacing: 10) {
@@ -510,11 +576,11 @@ struct OverviewTabView: View {
                 )
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("HRV \(Int(app.dailySnapshot.stress.hrvSDNNMs.rounded())) ms")
+                    Text(hrvText)
                         .font(.system(size: 16.5, weight: .medium))
                         .monospacedDigit()
                         .foregroundColor(.primary)
-                    Text("血氧 \(app.dailySnapshot.latestSpO2)% · VO₂ \(String(format: "%.1f", app.dailySnapshot.vo2Max))")
+                    Text("\(spo2Text) · \(vo2Text)")
                         .font(.caption2)
                         .monospacedDigit()
                         .foregroundColor(.secondary)

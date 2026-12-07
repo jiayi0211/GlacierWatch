@@ -14,7 +14,7 @@ final class XiaomiV1RxChannel {
     static let chunkEndAck     = Data([0x00, 0x00, 0x01, 0x00])
 
     let channelLabel: String
-    let requireEncryption: Bool
+    var requireEncryption: Bool
     let missingChunkTimeout: TimeInterval
     let maxMissingRetries: Int
     let maxChunksLimit: Int

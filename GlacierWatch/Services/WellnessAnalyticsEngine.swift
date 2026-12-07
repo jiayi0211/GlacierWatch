@@ -70,30 +70,40 @@ struct AnomalyRadarSummary: Equatable {
 /// （注：K65 无腕部皮肤温度传感器，异常雷达诚实基于其余 5 维真实体征计算。）
 enum WellnessAnalyticsEngine {
 
-    static func computeBodyBattery(night: SleepNightSummary, snapshot: DailyHealthSnapshot) -> BodyBatterySummary {
+    static func computeBodyBattery(night: SleepNightSummary?, snapshot: DailyHealthSnapshot) -> BodyBatterySummary {
+        // 仅存在真实已睡证据的记录才参与睡眠充电计算；仅就寝窗口记录绝不计入睡眠恢复！
+        let validNight: SleepNightSummary? = (night?.hasSleepEvidence == true) ? night : nil
+        guard validNight != nil || snapshot.hasAnyRealHealthMetric else {
+            return BodyBatterySummary(
+                currentLevel: 0,
+                morningPeak: 0,
+                chargedPoints: 0,
+                drainedPoints: 0,
+                statusText: "等待同步数据",
+                hourlyCurve: Array(repeating: 0, count: 12)
+            )
+        }
         let baseHRV = snapshot.baselineHRVMs ?? 58.0
-        let sleepContribution = min(65, Int(Double(night.score) * 0.72))
-        let hrvBonus = max(-8, min(12, Int((snapshot.stress.hrvSDNNMs - baseHRV) * 0.6)))
+        let sleepScore = validNight?.score ?? 55
+        let sleepContribution = validNight != nil ? min(65, Int(Double(sleepScore) * 0.72)) : 0
+        let hrvBonus = snapshot.stress.hrvSDNNMs > 0 ? max(-8, min(12, Int((snapshot.stress.hrvSDNNMs - baseHRV) * 0.6))) : 0
         let morningPeak = max(35, min(100, 28 + sleepContribution + hrvBonus))
 
-        let stressDrain = Int(Double(snapshot.stress.averageStress) * 0.68)
+        let stressDrain = snapshot.stress.averageStress > 0 ? Int(Double(snapshot.stress.averageStress) * 0.68) : 0
         let activityDrain = Int(Double(snapshot.activeCalories) * 0.045)
-        let drained = max(8, min(morningPeak - 5, stressDrain + activityDrain))
+        let drained = max(0, min(morningPeak - 5, stressDrain + activityDrain))
         let current = max(5, min(100, morningPeak - drained))
 
-        // 构造 12 个时段的充放电曲线（夜间充电 -> 早晨峰值 -> 白天按压力区间逐步消耗）
         let baseNight = max(12, morningPeak - sleepContribution)
         let buckets = snapshot.stress.allDayBuckets
         var curve: [Int] = []
         curve.reserveCapacity(12)
         for i in 0..<12 {
             if i <= 3 {
-                // 00:00 ~ 06:00 睡眠充电段
                 let frac = Double(i) / 3.0
                 let val = Int((Double(baseNight) + Double(morningPeak - baseNight) * frac).rounded())
                 curve.append(max(5, min(100, val)))
             } else {
-                // 08:00 ~ 22:00 白天随压力与活动消耗
                 let prev = curve.last ?? morningPeak
                 let stressVal = i < buckets.count ? (buckets[i].minVal + buckets[i].maxVal) / 2.0 : Double(snapshot.stress.averageStress)
                 let stepDrain = max(1, Int((stressVal / 10.5).rounded()))
@@ -105,11 +115,15 @@ enum WellnessAnalyticsEngine {
         }
 
         let status: String
-        switch current {
-        case 75...100: status = "精力充沛"
-        case 50..<75:  status = "状态良好"
-        case 25..<50:  status = "电量适中"
-        default:       status = "建议小憩恢复"
+        if validNight == nil {
+            status = "缺睡眠 · 仅活动估算"
+        } else {
+            switch current {
+            case 75...100: status = "精力充沛"
+            case 50..<75:  status = "状态良好"
+            case 25..<50:  status = "电量适中"
+            default:       status = "建议小憩恢复"
+            }
         }
 
         return BodyBatterySummary(
@@ -122,22 +136,53 @@ enum WellnessAnalyticsEngine {
         )
     }
 
-    static func computeRecoveryStrain(night: SleepNightSummary, snapshot: DailyHealthSnapshot) -> RecoveryStrainSummary {
-        // 恢复度权重：HRV 40% + 睡眠评分 35% + 静息心率偏差 15% + 血氧 10%（优先使用 Apple 健康 28 日真实个人基准）
+    static func computeRecoveryStrain(night: SleepNightSummary?, snapshot: DailyHealthSnapshot) -> RecoveryStrainSummary {
+        let validNight: SleepNightSummary? = (night?.hasSleepEvidence == true) ? night : nil
+        let rawEffort = Double(snapshot.activeCalories) / 42.0 + Double(snapshot.todaySteps) / 2600.0
+        let currentStrain = (snapshot.activeCalories > 0 || snapshot.todaySteps > 0)
+            ? min(20.5, max(0.5, (log(1.0 + rawEffort) * 6.2 * 10.0).rounded() / 10.0))
+            : 0.0
+
+        guard validNight != nil || snapshot.stress.hrvSDNNMs > 0 || snapshot.restingHeartRate > 0 else {
+            return RecoveryStrainSummary(
+                recoveryPercent: 0,
+                zone: .yellow,
+                currentStrain: currentStrain,
+                targetStrainLow: 0,
+                targetStrainHigh: 0,
+                coachAdvice: "尚未同步到手表有效睡眠、静息心率或夜间 RR 间期，暂不估算恢复度。"
+            )
+        }
+
         let baseHRV = snapshot.baselineHRVMs ?? 58.0
         let baseRHR = snapshot.baselineRestingHR ?? 60.0
-        let hrvNorm = max(0.0, min(100.0, 50.0 + (snapshot.stress.hrvSDNNMs - baseHRV) * 2.2))
-        let sleepNorm = Double(max(0, min(100, night.score)))
-        let rhrDelta = baseRHR - Double(snapshot.restingHeartRate) // 低于个人基准越好
-        let rhrNorm = max(20.0, min(100.0, 75.0 + rhrDelta * 4.0))
-        let spo2Norm = snapshot.latestSpO2 >= 96 ? 100.0 : max(40.0, Double(snapshot.latestSpO2 - 88) * 10.0)
+        var weightedSum = 0.0
+        var totalWeight = 0.0
 
-        let recovery = Int((hrvNorm * 0.40 + sleepNorm * 0.35 + rhrNorm * 0.15 + spo2Norm * 0.10).rounded())
+        if snapshot.stress.hrvSDNNMs > 0 {
+            let hrvNorm = max(0.0, min(100.0, 50.0 + (snapshot.stress.hrvSDNNMs - baseHRV) * 2.2))
+            weightedSum += hrvNorm * 0.40
+            totalWeight += 0.40
+        }
+        if let validNight {
+            let sleepNorm = Double(max(0, min(100, validNight.score)))
+            weightedSum += sleepNorm * 0.35
+            totalWeight += 0.35
+        }
+        if snapshot.restingHeartRate > 0 {
+            let rhrDelta = baseRHR - Double(snapshot.restingHeartRate)
+            let rhrNorm = max(20.0, min(100.0, 75.0 + rhrDelta * 4.0))
+            weightedSum += rhrNorm * 0.15
+            totalWeight += 0.15
+        }
+        if snapshot.latestSpO2 >= 50 {
+            let spo2Norm = snapshot.latestSpO2 >= 96 ? 100.0 : max(40.0, Double(snapshot.latestSpO2 - 88) * 10.0)
+            weightedSum += spo2Norm * 0.10
+            totalWeight += 0.10
+        }
+
+        let recovery = totalWeight > 0 ? Int((weightedSum / totalWeight).rounded()) : 0
         let clampedRecovery = max(10, min(99, recovery))
-
-        // 今日心血管负荷（0 - 21 对数尺度，参考运动热量、步数与峰值心率）
-        let rawEffort = Double(snapshot.activeCalories) / 42.0 + Double(snapshot.todaySteps) / 2600.0
-        let currentStrain = min(20.5, max(1.2, (log(1.0 + rawEffort) * 6.2 * 10.0).rounded() / 10.0))
 
         let zone: RecoveryZone
         let low: Double
@@ -146,7 +191,7 @@ enum WellnessAnalyticsEngine {
         if clampedRecovery >= 67 {
             zone = .green
             low = 12.0; high = 16.5
-            advice = "HRV 与睡眠恢复俱佳，今天适合中高强度有氧或力量训练。"
+            advice = "现有实测体征恢复良好，今天适合中高强度有氧或力量训练。"
         } else if clampedRecovery >= 40 {
             zone = .yellow
             low = 7.5; high = 11.5
@@ -154,7 +199,7 @@ enum WellnessAnalyticsEngine {
         } else {
             zone = .red
             low = 2.0; high = 6.0
-            advice = "自主神经负荷偏重，今天优先低强度活动、呼吸引导并提前 30 分钟入睡。"
+            advice = "恢复偏低，今天优先低强度活动、呼吸引导并提前入睡。"
         }
 
         return RecoveryStrainSummary(
@@ -167,52 +212,58 @@ enum WellnessAnalyticsEngine {
         )
     }
 
-    static func computeTrainingLoad(night: SleepNightSummary, snapshot: DailyHealthSnapshot) -> TrainingLoadSummary {
-        // 优先使用从 Apple 健康回读的真实 7 日 / 28 日活动热量负荷；无历史数据时回退今日活动推算
-        let daily7: [Double]
-        let chronic28: Double
+    static func computeTrainingLoad(night: SleepNightSummary?, snapshot: DailyHealthSnapshot) -> TrainingLoadSummary {
+        _ = night
         if let real7 = snapshot.realDaily7Loads, real7.count == 7, real7.contains(where: { $0 > 0 }) {
-            daily7 = real7
-            let realAcute = real7.reduce(0, +) / 7.0
-            chronic28 = max(15.0, snapshot.realChronic28Load ?? max(15.0, realAcute))
-        } else {
-            let todayLoad = max(18.0, Double(snapshot.activeCalories) * 0.18 + Double(snapshot.latestWorkout.durationMinutes) * 0.9)
-            let factors: [Double] = [0.78, 0.92, 1.15, 0.68, 0.88, 1.05, 1.0]
-            daily7 = factors.map { (todayLoad * $0).rounded() }
-            let fallbackAcute = daily7.reduce(0, +) / Double(daily7.count)
-            chronic28 = max(25.0, fallbackAcute * 0.91)
+            let acute7 = real7.reduce(0, +) / 7.0
+            let chronic28 = max(15.0, snapshot.realChronic28Load ?? max(15.0, acute7))
+            let ratio = (acute7 / max(1.0, chronic28) * 100.0).rounded() / 100.0
+            let (status, insight) = describeACWR(ratio)
+            return TrainingLoadSummary(
+                acute7DayLoad: acute7,
+                chronic28DayBaseline: chronic28,
+                acwrRatio: ratio,
+                statusLabel: status,
+                daily7Loads: real7,
+                insightText: insight
+            )
         }
-        let acute7 = daily7.reduce(0, +) / Double(max(1, daily7.count))
-        let ratio = (acute7 / max(1.0, chronic28) * 100.0).rounded() / 100.0
-
-        let status: String
-        let insight: String
-        switch ratio {
-        case ..<0.80:
-            status = "低于基准 · 恢复期"
-            insight = "过去 7 天运动量明显低于 28 天常态，适合轻松恢复或逐步加量。"
-        case 0.80...1.25:
-            status = "稳步提升 · 最佳区间"
-            insight = "7 日急性负荷与 28 日体能基线匹配良好（ACWR \(String(format: "%.2f", ratio))），能有效提升 VO2max 且不易受伤。"
-        case 1.25...1.45:
-            status = "高于基准 · 注意恢复"
-            insight = "近期训练强度上升较快，建议明天安排低强度步行并保证 ≥7.5 小时睡眠。"
-        default:
-            status = "过载风险 · 建议减量"
-            insight = "7 日负荷显著超过 28 日承受基线，请暂停高强度间歇，防范疲劳累积。"
+        guard snapshot.activeCalories > 0 || snapshot.hasRealWorkout else {
+            return TrainingLoadSummary(
+                acute7DayLoad: 0,
+                chronic28DayBaseline: 0,
+                acwrRatio: 0,
+                statusLabel: "等待同步负荷",
+                daily7Loads: Array(repeating: 0, count: 7),
+                insightText: "同步手表或读取 Apple 健康 28 日活动记录后生成真实训练负荷比。"
+            )
         }
-
+        let todayLoad = max(5.0, Double(snapshot.activeCalories) * 0.22)
+        let daily7 = [0, 0, 0, 0, 0, 0, todayLoad.rounded()]
         return TrainingLoadSummary(
-            acute7DayLoad: acute7,
-            chronic28DayBaseline: chronic28,
-            acwrRatio: ratio,
-            statusLabel: status,
+            acute7DayLoad: todayLoad.rounded(),
+            chronic28DayBaseline: todayLoad.rounded(),
+            acwrRatio: 1.0,
+            statusLabel: "仅今日样本",
             daily7Loads: daily7,
-            insightText: insight
+            insightText: "当前仅有今日单日活动数据，累积多日同步或读取 Apple 健康后可计算 7/28 日负荷比。"
         )
     }
 
-    static func computeAnomalyRadar(night: SleepNightSummary, snapshot: DailyHealthSnapshot) -> AnomalyRadarSummary {
+    private static func describeACWR(_ ratio: Double) -> (String, String) {
+        switch ratio {
+        case ..<0.80:
+            return ("低于基准 · 恢复期", "过去 7 天运动量明显低于 28 天常态，适合轻松恢复或逐步加量。")
+        case 0.80...1.25:
+            return ("稳步提升 · 最佳区间", "7 日急性负荷与 28 日体能基线匹配良好（ACWR \(String(format: "%.2f", ratio))），能有效提升 VO2max 且不易受伤。")
+        case 1.25...1.45:
+            return ("高于基准 · 注意恢复", "近期训练强度上升较快，建议明天安排低强度步行并保证 ≥7.5 小时睡眠。")
+        default:
+            return ("过载风险 · 建议减量", "7 日负荷显著超过 28 日承受基线，请暂停高强度间歇，防范疲劳累积。")
+        }
+    }
+
+    static func computeAnomalyRadar(night: SleepNightSummary?, snapshot: DailyHealthSnapshot) -> AnomalyRadarSummary {
         let rhrBase = snapshot.baselineRestingHR ?? 58.0
         let rhrLow = max(40, Int((rhrBase - 6).rounded()))
         let rhrHigh = Int((rhrBase + 7).rounded())
@@ -220,65 +271,76 @@ enum WellnessAnalyticsEngine {
         let hrvLow = max(22, Int((hrvBase - 14).rounded()))
         let hrvHigh = Int((hrvBase + 16).rounded())
 
-        let rhrOutlier = snapshot.restingHeartRate > rhrHigh || snapshot.restingHeartRate < rhrLow
-        let hrvOutlier = snapshot.stress.hrvSDNNMs < Double(hrvLow)
-        let respOutlier = night.averageRespRate >= 18.5 || night.averageRespRate <= 10.5
-        let spo2Outlier = snapshot.minSpO2 < 94
-        let awakeMins = night.minutes(for: .awake)
-        let sleepOutlier = awakeMins >= 45 || night.totalAsleepMinutes < 330
+        let hasRHR = snapshot.restingHeartRate > 0
+        let hasHRV = snapshot.stress.hrvSDNNMs > 0
+        let hasResp = night?.averageRespRateOptional != nil
+        let hasSpO2 = snapshot.minSpO2 >= 50
+        let hasSleep = night != nil && (night?.totalAsleepMinutes ?? 0) > 0
+
+        let rhrOutlier = hasRHR && (snapshot.restingHeartRate > rhrHigh || snapshot.restingHeartRate < rhrLow)
+        let hrvOutlier = hasHRV && (snapshot.stress.hrvSDNNMs < Double(hrvLow))
+        let respVal = night?.averageRespRateOptional ?? 0
+        let respOutlier = hasResp && (respVal >= 18.5 || respVal <= 10.5)
+        let spo2Outlier = hasSpO2 && (snapshot.minSpO2 < 94)
+        let awakeMins = night?.minutes(for: .awake) ?? 0
+        let sleepOutlier = hasSleep && (awakeMins >= 45 || (night?.totalAsleepMinutes ?? 0) < 330)
 
         let checks: [VitalBaselineCheck] = [
             VitalBaselineCheck(
                 id: "rhr",
                 name: "静息心率",
-                currentText: "\(snapshot.restingHeartRate) bpm",
+                currentText: hasRHR ? "\(snapshot.restingHeartRate) bpm" : "--",
                 baselineText: "\(rhrLow)–\(rhrHigh) bpm",
                 isOutlier: rhrOutlier,
-                note: rhrOutlier ? "高于个人常态，留意熬夜或免疫应激" : "稳定在个人基线内"
+                note: !hasRHR ? "待同步" : (rhrOutlier ? "高于个人常态，留意熬夜或免疫应激" : "稳定在个人基线内")
             ),
             VitalBaselineCheck(
                 id: "hrv",
                 name: "夜间 HRV (SDNN)",
-                currentText: "\(Int(snapshot.stress.hrvSDNNMs.rounded())) ms",
+                currentText: hasHRV ? "\(Int(snapshot.stress.hrvSDNNMs.rounded())) ms" : "--",
                 baselineText: "\(hrvLow)–\(hrvHigh) ms",
                 isOutlier: hrvOutlier,
-                note: hrvOutlier ? "副交感恢复偏弱，建议减少压力源" : "自主神经恢复正常"
+                note: !hasHRV ? "待同步夜间 RR 间期" : (hrvOutlier ? "副交感恢复偏弱，建议减少压力源" : "自主神经恢复正常")
             ),
             VitalBaselineCheck(
                 id: "resp",
                 name: "睡眠呼吸频率",
-                currentText: String(format: "%.1f 次/分", night.averageRespRate),
+                currentText: hasResp ? String(format: "%.1f 次/分", respVal) : "--",
                 baselineText: "12.0–17.5 次/分",
                 isOutlier: respOutlier,
-                note: respOutlier ? "夜间呼吸偏快，警惕呼吸道不适" : "呼吸节律平稳"
+                note: !hasResp ? "待同步夜间呼吸率" : (respOutlier ? "夜间呼吸偏快，警惕呼吸道不适" : "呼吸节律平稳")
             ),
             VitalBaselineCheck(
                 id: "spo2",
                 name: "夜间最低血氧",
-                currentText: "\(snapshot.minSpO2)%",
+                currentText: hasSpO2 ? "\(snapshot.minSpO2)%" : "--",
                 baselineText: "≥ 95%",
                 isOutlier: spo2Outlier,
-                note: spo2Outlier ? "夜间血氧出现短时偏低" : "血氧饱和度正常"
+                note: !hasSpO2 ? "待同步血氧数据" : (spo2Outlier ? "夜间血氧出现短时偏低" : "血氧饱和度正常")
             ),
             VitalBaselineCheck(
                 id: "sleep",
                 name: "睡眠连续性",
-                currentText: "清醒 \(awakeMins) 分",
+                currentText: hasSleep ? "清醒 \(awakeMins) 分" : "--",
                 baselineText: "≤ 35 分",
                 isOutlier: sleepOutlier,
-                note: sleepOutlier ? "夜间觉醒偏多或总时长不足" : "睡眠结构连续"
+                note: !hasSleep ? "待同步手表睡眠" : (sleepOutlier ? "夜间觉醒偏多或总时长不足" : "睡眠结构连续")
             )
         ]
 
+        let measuredCount = [hasRHR, hasHRV, hasResp, hasSpO2, hasSleep].filter { $0 }.count
         let flagged = checks.filter(\.isOutlier).count
         let level: AnomalyRadarSummary.AlertLevel
         let rec: String
-        if flagged == 0 {
+        if measuredCount == 0 {
             level = .normal
-            rec = "5 项 K65 实测体征全部处于个人典型基线内，身体状态稳定（注：K65 无腕温传感器）。"
+            rec = "尚未同步到体征样本，请先连接 Redmi Watch 2 完成一次同步。"
+        } else if flagged == 0 {
+            level = .normal
+            rec = "已采集的 \(measuredCount)/5 项体征均处于典型基线内（K65 无腕温传感器）。"
         } else if flagged == 1 {
             level = .watch
-            rec = "有 1 项体征轻度偏离常态，今晚适当早睡并多补水观察。"
+            rec = "有 1 项实测体征轻度偏离常态，今晚适当早睡并多补水观察。"
         } else {
             level = .warning
             rec = "有 \(flagged) 项体征同时偏离基线，可能处于熬夜透支或感冒前兆，建议减少剧烈运动并尽早休息。"

@@ -18,16 +18,38 @@ final class WatchBLEManager: NSObject, ObservableObject {
     @Published var selectedWriteChannel: K65WriteChannel = .fe95Data0052
     @Published var availableWriteChannels: [K65WriteChannel] = []
     @Published var installedWatchfaces: [InstalledWatchfaceItem] = []
+    enum ActivityChannelState: Equatable {
+        case notFound
+        case discovered
+        case subscribing
+        case ready
+        case failed(String)
+
+        var isReady: Bool {
+            if case .ready = self { return true }
+            return false
+        }
+    }
+
     @Published var isAuthenticated: Bool = false
+    @Published var activityChannelState: ActivityChannelState = .notFound
+    @Published var sessionContentionWarning: String? = nil
     @Published var watchfaceUploadProgress: Double? = nil
     @Published var watchfaceUploadStatus: String? = nil
+
+    var isActivityChannelReady: Bool {
+        activityChannelState.isReady && activityCharacteristic != nil
+    }
 
     var onLog: ((BLELogEntry.Direction, String) -> Void)?
     var onIncomingPayload: ((Data) -> Void)?
     var onParsedEvent: ((XiaomiParsedEvent) -> Void)?
     var onActivityDecryptedSlice: ((Data, UInt64) -> Void)?
+    var onActivityFrameAborted: ((String) -> Void)?
+    var onActivityChannelReadyChanged: ((Bool) -> Void)?
     var onRehandshakeStarted: ((String) -> Void)?
     var onAuthenticated: (() -> Void)?
+    var onCommandDeliveryFailed: ((K65CommandFrame, String) -> Void)?
     var onUnexpectedDisconnect: ((String) -> Void)?
 
     private var centralManager: CBCentralManager!
@@ -47,27 +69,87 @@ final class WatchBLEManager: NSObject, ObservableObject {
     private var txNotifyEnabled: Bool = false
     private var autoHandshakeScheduled: Bool = false
 
-    // miwear-auth + AES-128-CCM Session State
+    // miwear-auth + AES-128-CCM Session State + Unified Epoch & Contention Backoff
     private var sessionKeys: XiaomiCrypto.SessionKeys?
     private var pendingPhoneNonce: Data?
+    private var isAwaitingAuthConfirm: Bool = false
+    private var sessionEpoch: UInt64 = 0
+    private var nextTxID: UInt64 = 0
+    private var authStep2TxID: UInt64? = nil
+    private var pendingAuthStep2Insert: Bool = false
+    private var handshakeStartedAt: Date? = nil
+    private var handshakeDeadlineWorkItem: DispatchWorkItem? = nil
     private var encryptedIndex: UInt16 = 1 // index = 0 专用于 Auth Step 2 CompanionDevice
     private var lastAutoRehandshakeAt: Date = .distantPast
+    private var sessionAuthenticatedAt: Date? = nil
+    private var cleanRxMessagesInSession: Int = 0
+    private var rehandshakeFailureStreak: Int = 0
+    private let maxAutoRehandshakeStreak: Int = 3
+    private var scheduledRehandshakeWorkItem: DispatchWorkItem? = nil
 
-    // L1 TX FIFO Flow-Control Queue & Chunking State
+    var isFreshHandshakeInProgress: Bool {
+        guard connectionPhase == .authenticating, let started = handshakeStartedAt else { return false }
+        return Date().timeIntervalSince(started) < 3.0
+    }
+
+    // L1 TX In-Flight State Machine (P1-04/05: 严格 txID/epoch/阶段/实际下发标记 + 有界分片与 NACK 重试预算)
+    private enum TxStage: Equatable {
+        case waitingSingleAck
+        case waitingChunkStartAck
+        case waitingChunkEndAck
+    }
+
+    private struct InFlightTx {
+        let txID: UInt64
+        let command: K65CommandFrame
+        let epoch: UInt64
+        let wireSinglePacket: Data?
+        let chunkStartFrame: Data?
+        let chunkStream: Data?
+        let chunkPayloadSize: Int
+        var stage: TxStage
+        var retriesRemaining: Int
+        var chunkEndRetriesRemaining: Int
+        var nackResendBudget: Int
+        let hardDeadlineAt: Date
+        /// 事务生命周期内单向标记：只要曾向 BLE 写出过任何字节（含首包/起始帧/部分分片），就永不清零，用于失败后强制迟到 ACK 隔离
+        var hasSentAnyPacketToBLE: Bool
+        /// 是否曾因超时重传过可能产生重复 ACK 的包（成功后需短暂排空隔离，防第二个 ACK 错认下一事务）
+        var hadTimeoutRetransmission: Bool
+        /// 当前阶段是否已真正提交到 BLE（用于拦截排队期间到达的旧 ACK）
+        var isStageDispatchedToBLE: Bool
+    }
+
+    // CoreBluetooth Write Backpressure Queue (绑定 peripheralID + epoch + txID，仅在实际下发后才启动 ACK 计时)
+    private struct QueuedBLEWrite {
+        let peripheralID: UUID
+        let epoch: UInt64
+        let txID: UInt64?
+        let data: Data
+        let characteristic: CBCharacteristic
+        let writeType: CBCharacteristicWriteType
+        let isPriorityAck: Bool
+        let startsAckTimeoutContext: String?
+        let startsAckTimeoutDelay: TimeInterval?
+    }
+
     private var pendingFrames: [K65CommandFrame] = []
     private var deferredEncryptedFrames: [K65CommandFrame] = []
-    private var waitingAck: Bool = false
-    private var sendingChunked: Bool = false
-    private var currentTxChunkStream: Data?
-    private var currentTxChunkPayloadSize: Int = 242
+    private var inFlightTx: InFlightTx? = nil
     private var ackTimeoutWorkItem: DispatchWorkItem?
+    private var txHardDeadlineWorkItem: DispatchWorkItem?
+    private var txQuarantineWorkItem: DispatchWorkItem?
+    private var txQuarantineUntil: Date? = nil
+    private var isTxQuarantined: Bool = false
+    private var writeBackpressureQueue: [QueuedBLEWrite] = []
 
-    // L1 RX Multi-Packet Reassembly State (0x0051) + Missing Chunk NACK Retry
-    private var rxExpectedEncrypted: Bool = true
-    private var rxExpectedChunks: Int = 0
-    private var rxChunks: [Int: Data] = [:]
-    private var rxChunkTimeoutWorkItem: DispatchWorkItem?
-    private var rxMissingRetryCount: Int = 0
+    // L1 Command Dedicated RX State Machine (0x0051, 收敛到与 0053 同源的健壮接收器)
+    private let commandRxChannel = XiaomiV1RxChannel(
+        channelLabel: "FE95/0051",
+        requireEncryption: false,
+        missingChunkTimeout: 1.4,
+        maxMissingRetries: 3
+    )
 
     // L1 Activity Dedicated RX State Machine (0x0053, 严格与 0051 隔离且强制要求 AES-CCM 加密！)
     private let activityRxChannel = XiaomiV1RxChannel(
@@ -82,7 +164,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
     private var desiredRealtimeStreamEnabled: Bool = true
 
     var activitySessionGeneration: UInt64 {
-        activityRxChannel.connectionGeneration
+        sessionEpoch
     }
 
     func abortActivityL1Frame(reason: String? = nil) {
@@ -96,18 +178,26 @@ final class WatchBLEManager: NSObject, ObservableObject {
             onLog?(.info, "[实时流] 0053 原始健康文件同步进行中，已暂缓重新开启 (8,45) 实时流")
             return
         }
-        sendCommand(XiaomiWearProtocol.buildRealTimeStatsEnable(enabled))
+        coalesceRealtimeCommands(enable: enabled)
     }
 
     func setRealtimeStreamPausedForActivitySync(_ paused: Bool) {
         isRealtimeStreamPausedForActivitySync = paused
         if paused {
+            // P1-08: 暂停时先清掉队列里尚未发出的 (8,45) 开启帧，确保下载屏障生效
+            pendingFrames.removeAll { $0.firmwareSymbol == "Fitness.START_REALTIME" }
+            deferredEncryptedFrames.removeAll { $0.firmwareSymbol == "Fitness.START_REALTIME" }
             if isAuthenticated {
-                sendCommand(XiaomiWearProtocol.buildRealTimeStatsEnable(false))
+                coalesceRealtimeCommands(enable: false)
             }
         } else if desiredRealtimeStreamEnabled && isAuthenticated {
-            sendCommand(XiaomiWearProtocol.buildRealTimeStatsEnable(true))
+            coalesceRealtimeCommands(enable: true)
         }
+    }
+
+    private func coalesceRealtimeCommands(enable: Bool) {
+        pendingFrames.removeAll { $0.firmwareSymbol == "Fitness.START_REALTIME" || $0.firmwareSymbol == "Fitness.STOP_REALTIME" }
+        sendCommand(XiaomiWearProtocol.buildRealTimeStatsEnable(enable))
     }
 
     // L1 Watchface Mass DataUpload State (0x0055, incrementNonce = false)
@@ -129,11 +219,38 @@ final class WatchBLEManager: NSObject, ObservableObject {
 
     override init() {
         super.init()
-        configureActivityRxChannel()
+        configureRxChannels()
         centralManager = CBCentralManager(delegate: self, queue: nil)
     }
 
-    private func configureActivityRxChannel() {
+    private func configureRxChannels() {
+        // 0x0051 命令通道（握手期允许明文，认证成功后开启强制加密校验）
+        commandRxChannel.onWriteAck = { [weak self] ack in
+            guard let self, let peripheral = self.activePeripheral, peripheral.state == .connected else { return }
+            self.writeAckToCharacteristic(ack, char: self.rxCharacteristic, on: peripheral)
+        }
+        commandRxChannel.maxWriteLengthProvider = { [weak self] in
+            self?.activePeripheral?.maximumWriteValueLength(for: .withoutResponse) ?? 20
+        }
+        commandRxChannel.onDecryptedMessage = { [weak self] plain, _ in
+            guard let self else { return }
+            self.recordStableDecryptedMessage()
+            self.handleDecryptedWatchCommand(plain)
+        }
+        commandRxChannel.onAuthFailure = { [weak self] reason in
+            guard let self else { return }
+            if self.sessionKeys == nil {
+                self.onLog?(.info, "[FE95/0051] 收到旧会话加密推送，准备握手同步密钥")
+                self.scheduleAutoHandshakeIfReady(delay: 0.2)
+            } else {
+                self.triggerAutoRehandshakeIfNeeded(reason: reason)
+            }
+        }
+        commandRxChannel.onLog = { [weak self] dir, msg in
+            self?.onLog?(dir, msg)
+        }
+
+        // 0x0053 运动健康原始文件通道（始终强制 AES-CCM）
         activityRxChannel.onWriteAck = { [weak self] ack in
             guard let self, let peripheral = self.activePeripheral, peripheral.state == .connected else { return }
             self.writeAckToCharacteristic(ack, char: self.activityCharacteristic, on: peripheral)
@@ -141,11 +258,16 @@ final class WatchBLEManager: NSObject, ObservableObject {
         activityRxChannel.maxWriteLengthProvider = { [weak self] in
             self?.activePeripheral?.maximumWriteValueLength(for: .withoutResponse) ?? 20
         }
-        activityRxChannel.onDecryptedMessage = { [weak self] plain, gen in
-            self?.onActivityDecryptedSlice?(plain, gen)
+        activityRxChannel.onDecryptedMessage = { [weak self] plain, _ in
+            guard let self else { return }
+            self.recordStableDecryptedMessage()
+            self.onActivityDecryptedSlice?(plain, self.sessionEpoch)
         }
         activityRxChannel.onAuthFailure = { [weak self] reason in
             self?.triggerAutoRehandshakeIfNeeded(reason: reason)
+        }
+        activityRxChannel.onFrameAborted = { [weak self] reason in
+            self?.onActivityFrameAborted?(reason)
         }
         activityRxChannel.onLog = { [weak self] dir, msg in
             self?.onLog?(dir, msg)
@@ -154,15 +276,16 @@ final class WatchBLEManager: NSObject, ObservableObject {
 
     // MARK: - Discovery & Auto-Connect (Zero Unbind / Safe for NFC Transit Cards)
 
+    /// P1-19 修复：仅检索小米服务 (`0xFE95`, `0xFDAB`) 避免误抓耳机/其他 BLE 设备，并同步返回已取回候选列表消除异步竞态
     @discardableResult
-    func retrieveSystemConnectedWatches(autoConnectIfKeyPresent: Bool = false) -> Int {
+    func retrieveSystemConnectedWatches(autoConnectIfKeyPresent: Bool = false) -> [DiscoveredWatch] {
         guard centralManager.state == .poweredOn else {
             onLog?(.warn, "系统蓝牙未开启或未授权 (state=\(centralManager.state.rawValue))")
-            return 0
+            return []
         }
-        let services = [K65UUID.xiaomiService, K65UUID.xiaomiWearService, K65UUID.deviceInfoService]
+        let services = [K65UUID.xiaomiService, K65UUID.xiaomiWearService]
         let connected = centralManager.retrieveConnectedPeripherals(withServices: services)
-        var added = 0
+        var results: [DiscoveredWatch] = []
         var preferredID: UUID? = nil
 
         for p in connected {
@@ -184,12 +307,12 @@ final class WatchBLEManager: NSObject, ObservableObject {
                 macAddress: nil,
                 isSystemConnected: true
             )
+            results.append(entry)
             upsertDiscovered(entry)
-            added += 1
         }
 
-        if added > 0 {
-            onLog?(.rx, "已从 iOS 共享 GATT 池零断连取回 \(added) 台系统已连手表")
+        if !results.isEmpty {
+            onLog?(.rx, "已从 iOS 共享 GATT 池零断连取回 \(results.count) 台系统已连小米手表")
             if autoConnectIfKeyPresent,
                !isUserInitiatedDisconnect,
                activePeripheral == nil,
@@ -198,9 +321,9 @@ final class WatchBLEManager: NSObject, ObservableObject {
                 connect(deviceID: targetID)
             }
         } else {
-            onLog?(.info, "系统 GATT 池暂未返回已连手表，可点击扫描或确认手表处于蓝牙连接状态")
+            onLog?(.info, "系统 GATT 池暂未返回已连小米手表，可点击扫描或确认手表处于蓝牙连接状态")
         }
-        return added
+        return results
     }
 
     func startScan(xiaomiServiceOnly: Bool = false) {
@@ -285,6 +408,104 @@ final class WatchBLEManager: NSObject, ObservableObject {
         startEncryptedHandshake(isAutoRecovery: false)
     }
 
+    /// 供用户手动点「同步手表」时打破会话冲突暂停并强制重建加密会话
+    func forceManualRehandshake() {
+        startEncryptedHandshake(isAutoRecovery: false)
+    }
+
+    /// 仅在连续稳定通信（认证满 15 秒且成功解密 >= 3 条业务消息）后才清零冲突退避计数
+    private func recordStableDecryptedMessage() {
+        guard isAuthenticated else { return }
+        cleanRxMessagesInSession += 1
+        if let authedAt = sessionAuthenticatedAt,
+           Date().timeIntervalSince(authedAt) >= 15.0,
+           cleanRxMessagesInSession >= 3 {
+            rehandshakeFailureStreak = 0
+            sessionContentionWarning = nil
+        }
+    }
+
+    private func cancelScheduledRehandshake() {
+        scheduledRehandshakeWorkItem?.cancel()
+        scheduledRehandshakeWorkItem = nil
+    }
+
+    private func cancelHandshakeDeadline() {
+        handshakeDeadlineWorkItem?.cancel()
+        handshakeDeadlineWorkItem = nil
+    }
+
+    private func cancelTxQuarantine() {
+        txQuarantineWorkItem?.cancel()
+        txQuarantineWorkItem = nil
+        txQuarantineUntil = nil
+        isTxQuarantined = false
+    }
+
+    private func enterLateAckQuarantine(duration: TimeInterval = 1.6) {
+        let targetUntil = Date().addingTimeInterval(duration)
+        if let existing = txQuarantineUntil, existing >= targetUntil, isTxQuarantined {
+            return
+        }
+        txQuarantineUntil = targetUntil
+        isTxQuarantined = true
+        txQuarantineWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.isTxQuarantined = false
+            self.txQuarantineUntil = nil
+            self.txQuarantineWorkItem = nil
+            self.drainTxQueue()
+        }
+        txQuarantineWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, targetUntil.timeIntervalSinceNow), execute: work)
+    }
+
+    /// 统一清理在途事务：只要该事务曾向 BLE 发包上空（或调用方传入已发包标记），强制进入 1.6s 迟到 ACK 隔离窗口
+    private func abandonInFlightTxAndQuarantineIfSent(extraSentFlag: Bool = false) {
+        let everSent = extraSentFlag || (inFlightTx?.hasSentAnyPacketToBLE == true)
+        if let flight = inFlightTx {
+            purgeQueuedWrites(forTxID: flight.txID)
+        }
+        inFlightTx = nil
+        authStep2TxID = nil
+        pendingAuthStep2Insert = false
+        if everSent {
+            enterLateAckQuarantine(duration: 1.6)
+        }
+    }
+
+    /// R2-05 修复：握手失败/拒绝/业务超时统一状态回收并清零 `pendingPhoneNonce`，迟到挑战绝不能复活已结束握手！
+    private func failHandshake(reason: String, hadDispatchedWirePacket: Bool = false) {
+        cancelHandshakeDeadline()
+        cancelAckTimeout()
+        cancelTxHardDeadline()
+        abandonInFlightTxAndQuarantineIfSent(extraSentFlag: hadDispatchedWirePacket)
+        pendingPhoneNonce = nil
+        handshakeStartedAt = nil
+        isAwaitingAuthConfirm = false
+        isAuthenticated = false
+        sessionKeys = nil
+        sessionAuthenticatedAt = nil
+        cleanRxMessagesInSession = 0
+        pendingFrames.removeAll { !$0.requiresEncryption }
+        connectionPhase = (activePeripheral?.state == .connected) ? .connected : .disconnected
+        onLog?(.warn, "[AUTH] 握手终止：\(reason)")
+    }
+
+    private func scheduleHandshakeDeadline(epoch: UInt64, timeout: TimeInterval = 8.0) {
+        cancelHandshakeDeadline()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.sessionEpoch == epoch,
+                  self.connectionPhase == .authenticating,
+                  !self.isAuthenticated else { return }
+            self.failHandshake(reason: "握手业务响应超时 (\(Int(timeout))s)，已恢复可重连状态")
+        }
+        handshakeDeadlineWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: work)
+    }
+
     func startEncryptedHandshake(isAutoRecovery: Bool = false) {
         guard let hexKey = KeychainStore.loadAuthKey(),
               let keyData = KeychainStore.hexToData(hexKey),
@@ -300,13 +521,29 @@ final class WatchBLEManager: NSObject, ObservableObject {
             return
         }
 
+        cancelScheduledRehandshake()
+        cancelHandshakeDeadline()
         cancelAckTimeout()
-        cancelRxChunkTimeout()
-        waitingAck = false
-        sendingChunked = false
-        currentTxChunkStream = nil
-        rxExpectedChunks = 0
-        rxChunks.removeAll()
+        cancelTxHardDeadline()
+        // R2-03 修复：若本次重握手放弃了已发包上空的旧事务，主动建立 1.6s 迟到 ACK 隔离窗口；同时保留尚未到期的已有隔离窗口
+        if let until = txQuarantineUntil, Date() >= until {
+            cancelTxQuarantine()
+        }
+        abandonInFlightTxAndQuarantineIfSent()
+        writeBackpressureQueue.removeAll()
+        sessionEpoch &+= 1
+        let currentEpoch = sessionEpoch
+        handshakeStartedAt = Date()
+        sessionAuthenticatedAt = nil
+        cleanRxMessagesInSession = 0
+        commandRxChannel.requireEncryption = false
+        commandRxChannel.reset(incrementGeneration: true)
+        activityRxChannel.reset(incrementGeneration: true)
+        if !isAutoRecovery {
+            rehandshakeFailureStreak = 0
+            sessionContentionWarning = nil
+            onRehandshakeStarted?("手动重握手")
+        }
 
         pendingFrames.removeAll { !$0.requiresEncryption }
         if !pendingFrames.isEmpty {
@@ -316,9 +553,11 @@ final class WatchBLEManager: NSObject, ObservableObject {
         }
 
         isAuthenticated = false
+        isAwaitingAuthConfirm = false
         sessionKeys = nil
         encryptedIndex = 1
         connectionPhase = .authenticating
+        scheduleHandshakeDeadline(epoch: currentEpoch, timeout: 8.0)
 
         let nonce = XiaomiCrypto.randomNonce(length: 16)
         pendingPhoneNonce = nonce
@@ -331,12 +570,66 @@ final class WatchBLEManager: NSObject, ObservableObject {
         drainTxQueue()
     }
 
+    /// 正常 Nonce 索引接近上限时的主动轮换握手：独立于小米运动健康争抢退避策略，避免 deferred 队列饥饿卡死
+    private func startNonceRotationRehandshake() {
+        onLog?(.info, "[加密索引轮换] 发送索引已达 \(encryptedIndex)，主动执行密钥轮换握手")
+        onRehandshakeStarted?("加密索引轮换")
+        startEncryptedHandshake(isAutoRecovery: false)
+    }
+
+    /// P1-06 修复：会话争抢指数退避（带到期自动重试调度；达上限时显式失效当前加密会话，待用户手动同步即可重建）
     private func triggerAutoRehandshakeIfNeeded(reason: String) {
-        let now = Date()
-        guard now.timeIntervalSince(lastAutoRehandshakeAt) >= 3.0 else { return }
         guard KeychainStore.loadAuthKey() != nil else { return }
+        if rehandshakeFailureStreak >= maxAutoRehandshakeStreak {
+            cancelScheduledRehandshake()
+            cancelHandshakeDeadline()
+            cancelAckTimeout()
+            cancelTxHardDeadline()
+            abandonInFlightTxAndQuarantineIfSent()
+            handshakeStartedAt = nil
+            writeBackpressureQueue.removeAll()
+            isAuthenticated = false
+            isAwaitingAuthConfirm = false
+            sessionKeys = nil
+            sessionAuthenticatedAt = nil
+            cleanRxMessagesInSession = 0
+            if activePeripheral?.state == .connected {
+                connectionPhase = .connected
+            }
+            let msg = "检测到与小米运动健康并发争夺蓝牙加密会话，已暂停自动重握手；请关闭官方 App 后台后手动点「同步手表」"
+            if sessionContentionWarning != msg {
+                sessionContentionWarning = msg
+                onLog?(.warn, "[\(reason)] \(msg)")
+                onRehandshakeStarted?("会话冲突已暂停")
+            }
+            return
+        }
+
+        let backoffSeconds: TimeInterval = rehandshakeFailureStreak == 0 ? 3.0 : (rehandshakeFailureStreak == 1 ? 10.0 : 30.0)
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastAutoRehandshakeAt)
+        if elapsed < backoffSeconds {
+            // 未到退避窗口：安排带 epoch 校验的到期自动重试（绝不静默丢弃恢复）
+            guard scheduledRehandshakeWorkItem == nil else { return }
+            let remaining = max(0.2, backoffSeconds - elapsed)
+            let expectedEpoch = sessionEpoch
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.scheduledRehandshakeWorkItem = nil
+                guard self.sessionEpoch == expectedEpoch,
+                      self.activePeripheral?.state == .connected,
+                      self.connectionPhase != .authenticating else { return }
+                self.triggerAutoRehandshakeIfNeeded(reason: reason)
+            }
+            scheduledRehandshakeWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+            return
+        }
+
+        cancelScheduledRehandshake()
         lastAutoRehandshakeAt = now
-        onLog?(.warn, "[\(reason)] 自动重跑一次 miwear-auth 握手以恢复加密计数器…")
+        rehandshakeFailureStreak += 1
+        onLog?(.warn, "[\(reason)] 第 \(rehandshakeFailureStreak)/\(maxAutoRehandshakeStreak) 次自动重握手（退避 \(Int(backoffSeconds))s）以恢复加密会话…")
         onRehandshakeStarted?(reason)
         startEncryptedHandshake(isAutoRecovery: true)
     }
@@ -419,8 +712,97 @@ final class WatchBLEManager: NSObject, ObservableObject {
         onLog?(.tx, "[RAW \(channel.shortLabel)] \(command.summary) | hex=\(command.payload.hexString)")
     }
 
+    // MARK: - CoreBluetooth Write Backpressure Scheduler (P1-04: 绑定 epoch/txID，实际写出后才启动 ACK 计时)
+
+    private func enqueueBLEWrite(
+        _ data: Data,
+        for char: CBCharacteristic,
+        on peripheral: CBPeripheral,
+        isPriorityAck: Bool = false,
+        txID: UInt64? = nil,
+        startsAckTimeoutContext: String? = nil,
+        startsAckTimeoutDelay: TimeInterval? = nil
+    ) {
+        let writeType: CBCharacteristicWriteType = char.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+        let item = QueuedBLEWrite(
+            peripheralID: peripheral.identifier,
+            epoch: sessionEpoch,
+            txID: txID,
+            data: data,
+            characteristic: char,
+            writeType: writeType,
+            isPriorityAck: isPriorityAck,
+            startsAckTimeoutContext: startsAckTimeoutContext,
+            startsAckTimeoutDelay: startsAckTimeoutDelay
+        )
+        if isPriorityAck {
+            // ACK/NACK 优先插入所有非 ACK 普通载荷之前
+            if let firstNonAck = writeBackpressureQueue.firstIndex(where: { !$0.isPriorityAck }) {
+                writeBackpressureQueue.insert(item, at: firstNonAck)
+            } else {
+                writeBackpressureQueue.append(item)
+            }
+        } else {
+            writeBackpressureQueue.append(item)
+        }
+        flushBLEWriteQueue(on: peripheral)
+    }
+
+    private func purgeQueuedWrites(forTxID txID: UInt64) {
+        writeBackpressureQueue.removeAll { $0.txID == txID }
+    }
+
+    private func flushBLEWriteQueue(on peripheral: CBPeripheral) {
+        guard peripheral.state == .connected,
+              activePeripheral?.identifier == peripheral.identifier else {
+            writeBackpressureQueue.removeAll()
+            return
+        }
+        while !writeBackpressureQueue.isEmpty {
+            let next = writeBackpressureQueue[0]
+            // 清理不属于当前外设、当前会话 epoch 或已被放弃的 TX 事务的过期包，防止串帧与错配 ACK！
+            if next.peripheralID != peripheral.identifier || next.epoch != sessionEpoch {
+                writeBackpressureQueue.removeFirst()
+                continue
+            }
+            if let itemTxID = next.txID {
+                guard let flight = inFlightTx, flight.txID == itemTxID else {
+                    writeBackpressureQueue.removeFirst()
+                    continue
+                }
+                // R2-04 修复：恢复可写时先拒绝已超过事务硬截止时间的背压包，绝不发送过期包！
+                if Date() >= flight.hardDeadlineAt {
+                    failInFlightTx(reason: "背压排队超过事务硬截止时限")
+                    return
+                }
+            }
+            if next.writeType == .withoutResponse && !peripheral.canSendWriteWithoutResponse {
+                // 等待 peripheralIsReady(toSendWriteWithoutResponse:) 唤醒继续写
+                break
+            }
+            writeBackpressureQueue.removeFirst()
+            peripheral.writeValue(next.data, for: next.characteristic, type: next.writeType)
+            if let itemTxID = next.txID,
+               var flight = inFlightTx,
+               flight.txID == itemTxID,
+               flight.epoch == sessionEpoch {
+                // 单向置 true：只要该事务有任何字节（含首包/起始帧/部分分片）真正写出，即永久记录！
+                flight.hasSentAnyPacketToBLE = true
+                if let ctx = next.startsAckTimeoutContext,
+                   let delay = next.startsAckTimeoutDelay {
+                    flight.isStageDispatchedToBLE = true
+                    inFlightTx = flight
+                    scheduleAckTimeout(forTxID: itemTxID, context: ctx, delay: delay)
+                } else {
+                    inFlightTx = flight
+                }
+            }
+        }
+    }
+
     private func drainTxQueue() {
-        guard !waitingAck && !sendingChunked else { return }
+        guard !isTxQuarantined else { return }
+        guard inFlightTx == nil else { return }
         guard !pendingFrames.isEmpty else { return }
         guard let peripheral = activePeripheral,
               peripheral.state == .connected,
@@ -430,32 +812,71 @@ final class WatchBLEManager: NSObject, ObservableObject {
         }
 
         let cmd = pendingFrames.removeFirst()
-        let maxWrite = max(20, min(509, peripheral.maximumWriteValueLength(for: .withoutResponse)))
+        let writeType: CBCharacteristicWriteType = txChar.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
+        let maxWrite = max(20, min(509, peripheral.maximumWriteValueLength(for: writeType)))
 
         // 1. 明文单帧（握手 Step 1 & Step 2）：00 00 02 02 + plainProtobuf
         if !cmd.requiresEncryption {
             var packet = Data([0x00, 0x00, 0x02, 0x02])
             packet.append(cmd.payload)
-            waitingAck = true
-            scheduleAckTimeout(context: cmd.summary, delay: 1.0)
-            peripheral.writeValue(packet, for: txChar, type: .withoutResponse)
+            nextTxID &+= 1
+            let txID = nextTxID
+            if pendingAuthStep2Insert {
+                pendingAuthStep2Insert = false
+                authStep2TxID = txID
+            }
+            let hardDeadline = Date().addingTimeInterval(6.0)
+            inFlightTx = InFlightTx(
+                txID: txID,
+                command: cmd,
+                epoch: sessionEpoch,
+                wireSinglePacket: packet,
+                chunkStartFrame: nil,
+                chunkStream: nil,
+                chunkPayloadSize: 0,
+                stage: .waitingSingleAck,
+                retriesRemaining: 1,
+                chunkEndRetriesRemaining: 0,
+                nackResendBudget: 0,
+                hardDeadlineAt: hardDeadline,
+                hasSentAnyPacketToBLE: false,
+                hadTimeoutRetransmission: false,
+                isStageDispatchedToBLE: false
+            )
+            scheduleTxHardDeadline(forTxID: txID, at: hardDeadline)
+            enqueueBLEWrite(
+                packet,
+                for: txChar,
+                on: peripheral,
+                txID: txID,
+                startsAckTimeoutContext: cmd.summary,
+                startsAckTimeoutDelay: 1.5
+            )
             onLog?(.tx, "[FE95/0052 明文L1] \(cmd.summary) (\(packet.count)B)")
             return
         }
 
-        // 2. AES-128-CCM 加密业务帧（encryptedIndex 从 1 递增）
+        // 2. AES-128-CCM 加密业务帧（P1-07: 计数器临近上限时走独立密钥轮换，不受会话冲突退避阻塞）
         guard let keys = sessionKeys else {
             deferredEncryptedFrames.insert(cmd, at: 0)
+            return
+        }
+        if encryptedIndex >= 60_000 {
+            deferredEncryptedFrames.insert(cmd, at: 0)
+            startNonceRotationRehandshake()
             return
         }
 
         let idx = encryptedIndex
         guard let encrypted = XiaomiCrypto.encryptPayload(cmd.payload, keys: keys, index: UInt32(idx)) else {
             onLog?(.warn, "AES-128-CCM 加密失败：\(cmd.summary)")
+            onCommandDeliveryFailed?(cmd, "AES-128-CCM 加密失败")
             drainTxQueue()
             return
         }
         encryptedIndex &+= 1
+        nextTxID &+= 1
+        let txID = nextTxID
 
         if encrypted.count + 6 <= maxWrite {
             var packet = Data([
@@ -464,71 +885,249 @@ final class WatchBLEManager: NSObject, ObservableObject {
                 UInt8((idx >> 8) & 0xFF)
             ])
             packet.append(encrypted)
-            waitingAck = true
-            scheduleAckTimeout(context: cmd.summary, delay: 1.0)
-            peripheral.writeValue(packet, for: txChar, type: .withoutResponse)
+            let hardDeadline = Date().addingTimeInterval(6.0)
+            inFlightTx = InFlightTx(
+                txID: txID,
+                command: cmd,
+                epoch: sessionEpoch,
+                wireSinglePacket: packet,
+                chunkStartFrame: nil,
+                chunkStream: nil,
+                chunkPayloadSize: 0,
+                stage: .waitingSingleAck,
+                retriesRemaining: 1,
+                chunkEndRetriesRemaining: 0,
+                nackResendBudget: 0,
+                hardDeadlineAt: hardDeadline,
+                hasSentAnyPacketToBLE: false,
+                hadTimeoutRetransmission: false,
+                isStageDispatchedToBLE: false
+            )
+            scheduleTxHardDeadline(forTxID: txID, at: hardDeadline)
+            enqueueBLEWrite(
+                packet,
+                for: txChar,
+                on: peripheral,
+                txID: txID,
+                startsAckTimeoutContext: cmd.summary,
+                startsAckTimeoutDelay: 1.5
+            )
             onLog?(.tx, "[FE95/0052 加密#\(idx)] \(cmd.summary) (\(packet.count)B)")
         } else {
             var stream = Data([UInt8(idx & 0xFF), UInt8((idx >> 8) & 0xFF)])
             stream.append(encrypted)
             let chunkPayloadSize = max(18, maxWrite - 2)
             let totalChunks = UInt16((stream.count + chunkPayloadSize - 1) / chunkPayloadSize)
-
-            currentTxChunkStream = stream
-            currentTxChunkPayloadSize = chunkPayloadSize
-            sendingChunked = true
-
             let startReq = Data([
                 0x00, 0x00, 0x00, 0x01,
                 UInt8(totalChunks & 0xFF),
                 UInt8((totalChunks >> 8) & 0xFF)
             ])
-            scheduleAckTimeout(context: "\(cmd.summary) [分片请求 \(totalChunks)片]", delay: 1.5)
-            peripheral.writeValue(startReq, for: txChar, type: .withoutResponse)
+            let hardDeadline = Date().addingTimeInterval(15.0)
+            inFlightTx = InFlightTx(
+                txID: txID,
+                command: cmd,
+                epoch: sessionEpoch,
+                wireSinglePacket: nil,
+                chunkStartFrame: startReq,
+                chunkStream: stream,
+                chunkPayloadSize: chunkPayloadSize,
+                stage: .waitingChunkStartAck,
+                retriesRemaining: 1,
+                chunkEndRetriesRemaining: 1,
+                nackResendBudget: 5,
+                hardDeadlineAt: hardDeadline,
+                hasSentAnyPacketToBLE: false,
+                hadTimeoutRetransmission: false,
+                isStageDispatchedToBLE: false
+            )
+            scheduleTxHardDeadline(forTxID: txID, at: hardDeadline)
+            enqueueBLEWrite(
+                startReq,
+                for: txChar,
+                on: peripheral,
+                txID: txID,
+                startsAckTimeoutContext: "\(cmd.summary) [分片请求 \(totalChunks)片]",
+                startsAckTimeoutDelay: 2.0
+            )
             onLog?(.tx, "[FE95/0052 分片起始#\(idx)] \(cmd.summary) (\(stream.count)B / \(totalChunks)片)")
         }
     }
 
     private func sendTxChunks(indices: [Int]? = nil) {
-        guard let stream = currentTxChunkStream,
+        guard var flight = inFlightTx,
+              flight.epoch == sessionEpoch,
+              let stream = flight.chunkStream,
               let peripheral = activePeripheral,
               peripheral.state == .connected,
               let txChar = txCharacteristic ?? channelCharacteristics[.fe95Data0052] else {
-            sendingChunked = false
-            currentTxChunkStream = nil
+            if let old = inFlightTx {
+                purgeQueuedWrites(forTxID: old.txID)
+            }
+            inFlightTx = nil
             drainTxQueue()
             return
         }
 
-        let chunkSize = currentTxChunkPayloadSize
+        cancelAckTimeout()
+        purgeQueuedWrites(forTxID: flight.txID)
+        flight.stage = .waitingChunkEndAck
+        flight.isStageDispatchedToBLE = false
+        inFlightTx = flight
+
+        let chunkSize = flight.chunkPayloadSize
         let totalCount = (stream.count + chunkSize - 1) / chunkSize
-        let targetOneBasedIndices = indices ?? Array(1...max(1, totalCount))
+        let targetOneBasedIndices = (indices ?? Array(1...max(1, totalCount))).filter { oneBased in
+            let z = oneBased - 1
+            return z >= 0 && (z * chunkSize) < stream.count
+        }
+        guard !targetOneBasedIndices.isEmpty else {
+            failInFlightTx(reason: "分片索引越界")
+            return
+        }
 
-        scheduleAckTimeout(context: "分片传输等待 00 00 01 00", delay: 2.0)
-
-        for oneBased in targetOneBasedIndices {
+        // 仅在最后一片真正提交给 CoreBluetooth 后才标记 isDispatchedToBLE 并启动结束 ACK 超时
+        for (pos, oneBased) in targetOneBasedIndices.enumerated() {
             let zeroIdx = oneBased - 1
-            guard zeroIdx >= 0 else { continue }
             let start = zeroIdx * chunkSize
-            guard start < stream.count else { continue }
             let end = min(start + chunkSize, stream.count)
             let cU16 = UInt16(oneBased)
             var pkt = Data([UInt8(cU16 & 0xFF), UInt8((cU16 >> 8) & 0xFF)])
             pkt.append(stream.subdata(in: start..<end))
-            peripheral.writeValue(pkt, for: txChar, type: .withoutResponse)
+            let isLast = (pos == targetOneBasedIndices.count - 1)
+            enqueueBLEWrite(
+                pkt,
+                for: txChar,
+                on: peripheral,
+                txID: flight.txID,
+                startsAckTimeoutContext: isLast ? "\(flight.command.summary) [分片结束等待 00 00 01 00]" : nil,
+                startsAckTimeoutDelay: isLast ? 2.5 : nil
+            )
         }
     }
 
-    private func scheduleAckTimeout(context: String, delay: TimeInterval) {
-        cancelAckTimeout()
+    /// R2-04 修复：独立事务硬截止定时器，覆盖背压排队 + 分片写出 + ACK 等待全生命周期，绝不因背压永久卡死！
+    private func scheduleTxHardDeadline(forTxID txID: UInt64, at deadline: Date) {
+        cancelTxHardDeadline()
+        let expectedEpoch = sessionEpoch
+        let remaining = max(0.1, deadline.timeIntervalSinceNow)
         let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            if self.waitingAck || self.sendingChunked {
-                self.onLog?(.warn, "L1 ACK 超时 (\(String(format: "%.1f", delay))s) 自动放行下一帧：\(context)")
-                self.waitingAck = false
-                self.sendingChunked = false
-                self.currentTxChunkStream = nil
-                self.drainTxQueue()
+            guard let self,
+                  self.sessionEpoch == expectedEpoch,
+                  let flight = self.inFlightTx,
+                  flight.txID == txID else { return }
+            self.failInFlightTx(reason: "事务超过硬截止时限（含背压等待）")
+        }
+        txHardDeadlineWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+    }
+
+    private func cancelTxHardDeadline() {
+        txHardDeadlineWorkItem?.cancel()
+        txHardDeadlineWorkItem = nil
+    }
+
+    private func failInFlightTx(reason: String) {
+        cancelAckTimeout()
+        cancelTxHardDeadline()
+        guard let flight = inFlightTx else { return }
+        // R2-03 修复：严格按单向 `hasSentAnyPacketToBLE` 判断是否曾向 BLE 发过包，杜绝重试/分片重发清零标志而绕过迟到 ACK 隔离！
+        let everSentOnAir = flight.hasSentAnyPacketToBLE
+        let failedCmd = flight.command
+        if authStep2TxID == flight.txID {
+            authStep2TxID = nil
+        }
+        purgeQueuedWrites(forTxID: flight.txID)
+        inFlightTx = nil
+        onLog?(.warn, "[FE95/0052] 命令投递失败（\(reason)）：\(failedCmd.summary)")
+        onCommandDeliveryFailed?(failedCmd, reason)
+
+        // R2-05 + R2-03 修复：握手帧失败时回收 `.authenticating` 状态，并若曾发包上空则同样保持 1.6s 迟到 ACK 隔离！
+        if !failedCmd.requiresEncryption && connectionPhase == .authenticating {
+            failHandshake(reason: "握手帧投递失败(\(reason))", hadDispatchedWirePacket: everSentOnAir)
+            return
+        }
+
+        // R2-03 修复：若曾写出给 BLE 后失败，进入 1.6s 迟到 ACK 隔离窗口，防止上一事务迟到 ACK 错认下一事务！
+        if everSentOnAir {
+            enterLateAckQuarantine(duration: 1.6)
+        } else {
+            drainTxQueue()
+        }
+    }
+
+    private func scheduleAckTimeout(forTxID txID: UInt64, context: String, delay: TimeInterval) {
+        cancelAckTimeout()
+        let expectedEpoch = sessionEpoch
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.sessionEpoch == expectedEpoch,
+                  var flight = self.inFlightTx,
+                  flight.txID == txID else { return }
+
+            guard let peripheral = self.activePeripheral,
+                  peripheral.state == .connected,
+                  let txChar = self.txCharacteristic ?? self.channelCharacteristics[.fe95Data0052] else {
+                self.failInFlightTx(reason: "连接已断开")
+                return
+            }
+
+            if Date() >= flight.hardDeadlineAt {
+                self.failInFlightTx(reason: "超过命令硬截止时限")
+                return
+            }
+
+            switch flight.stage {
+            case .waitingSingleAck:
+                if flight.retriesRemaining > 0, let singlePkt = flight.wireSinglePacket {
+                    flight.retriesRemaining -= 1
+                    flight.hadTimeoutRetransmission = true
+                    flight.isStageDispatchedToBLE = false
+                    self.purgeQueuedWrites(forTxID: flight.txID)
+                    self.inFlightTx = flight
+                    self.onLog?(.warn, "L1 单包 ACK 超时，使用原密文重试 1 次：\(context)")
+                    self.enqueueBLEWrite(
+                        singlePkt,
+                        for: txChar,
+                        on: peripheral,
+                        txID: flight.txID,
+                        startsAckTimeoutContext: "\(context) [重试]",
+                        startsAckTimeoutDelay: delay
+                    )
+                    return
+                }
+                self.failInFlightTx(reason: "单包 ACK 超时 (\(String(format: "%.1f", delay))s)")
+
+            case .waitingChunkStartAck:
+                if flight.retriesRemaining > 0, let startFrame = flight.chunkStartFrame {
+                    flight.retriesRemaining -= 1
+                    flight.hadTimeoutRetransmission = true
+                    flight.isStageDispatchedToBLE = false
+                    self.purgeQueuedWrites(forTxID: flight.txID)
+                    self.inFlightTx = flight
+                    self.onLog?(.warn, "L1 分片起始 ACK 超时，使用原密文重试起始请求：\(context)")
+                    self.enqueueBLEWrite(
+                        startFrame,
+                        for: txChar,
+                        on: peripheral,
+                        txID: flight.txID,
+                        startsAckTimeoutContext: "\(context) [起始重试]",
+                        startsAckTimeoutDelay: delay
+                    )
+                    return
+                }
+                self.failInFlightTx(reason: "分片起始 ACK 超时")
+
+            case .waitingChunkEndAck:
+                if flight.chunkEndRetriesRemaining > 0 {
+                    flight.chunkEndRetriesRemaining -= 1
+                    flight.hadTimeoutRetransmission = true
+                    self.inFlightTx = flight
+                    self.onLog?(.warn, "L1 分片结束 ACK 超时，重发同密文全部分片 1 次：\(context)")
+                    self.sendTxChunks(indices: nil)
+                    return
+                }
+                self.failInFlightTx(reason: "分片结束 ACK 超时")
             }
         }
         ackTimeoutWorkItem = work
@@ -540,73 +1139,88 @@ final class WatchBLEManager: NSObject, ObservableObject {
         ackTimeoutWorkItem = nil
     }
 
-    // MARK: - L1 RX Missing-Chunk NACK Recovery (`00 00 01 05 <missing_u16_le...>`)
-
-    private func scheduleRxChunkTimeout(on peripheral: CBPeripheral) {
-        cancelRxChunkTimeout()
-        let work = DispatchWorkItem { [weak self, weak peripheral] in
-            guard let self, let peripheral, peripheral.state == .connected else { return }
-            guard self.rxExpectedChunks > 0 else { return }
-            let missing = (1...self.rxExpectedChunks).filter { self.rxChunks[$0] == nil }
-            guard !missing.isEmpty else { return }
-
-            if self.rxMissingRetryCount >= 3 {
-                self.onLog?(.warn, "[FE95/0051] 分片重传已达上限，放弃本轮未完成分片 (\(self.rxChunks.count)/\(self.rxExpectedChunks))")
-                self.rxExpectedChunks = 0
-                self.rxChunks.removeAll()
-                self.rxMissingRetryCount = 0
-                return
-            }
-
-            self.rxMissingRetryCount += 1
-            let maxWrite = max(20, min(244, peripheral.maximumWriteValueLength(for: .withoutResponse)))
-            let maxCount = max(1, (maxWrite - 4) / 2)
-            var nack = Data([0x00, 0x00, 0x01, 0x05])
-            for m in missing.prefix(maxCount) {
-                let u = UInt16(m)
-                nack.append(contentsOf: [UInt8(u & 0xFF), UInt8((u >> 8) & 0xFF)])
-            }
-            self.writeAckToCharacteristic(nack, char: self.rxCharacteristic, on: peripheral)
-            self.onLog?(.info, "[FE95/0051] 请求手表重传缺失分片 (\(missing.count)片): \(missing.prefix(8))")
-            self.scheduleRxChunkTimeout(on: peripheral)
-        }
-        rxChunkTimeoutWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
-    }
-
-    private func cancelRxChunkTimeout() {
-        rxChunkTimeoutWorkItem?.cancel()
-        rxChunkTimeoutWorkItem = nil
-    }
-
-    // MARK: - L1 RX State Machine (`0052` ACKs & `0051` Commands/Chunks)
+    // MARK: - L1 RX State Machine (`0052` ACKs & `0051`/`0053` Dedicated XiaomiV1RxChannel)
 
     private func handleTxChannelNotification(_ data: Data) {
         let bytes = [UInt8](data)
         guard bytes.count >= 4 else { return }
         let chunkId = UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
         guard chunkId == 0 else { return }
+        guard var flight = inFlightTx, flight.epoch == sessionEpoch else { return }
+        // 拒绝尚未真正写出给 CoreBluetooth 前到达的同阶段迟到 ACK
+        guard flight.isStageDispatchedToBLE else {
+            onLog?(.info, "[FE95/0052] 忽略背压排队期间到达的迟到 ACK (type=\(bytes[2]), sub=\(bytes[3]))")
+            return
+        }
 
         switch bytes[2] {
         case 0x03:
-            cancelAckTimeout()
-            waitingAck = false
-            if bytes[3] != 0 {
-                onLog?(.warn, "[FE95/0052] 收到单包 NACK (code=\(bytes[3]))")
+            guard flight.stage == .waitingSingleAck else {
+                onLog?(.warn, "[FE95/0052] 忽略非单包阶段的 0x03 响应 (stage=\(flight.stage))")
+                return
             }
-            drainTxQueue()
+            cancelAckTimeout()
+            if bytes[3] != 0 {
+                if flight.retriesRemaining > 0,
+                   Date() < flight.hardDeadlineAt,
+                   let singlePkt = flight.wireSinglePacket,
+                   let peripheral = activePeripheral,
+                   peripheral.state == .connected,
+                   let txChar = txCharacteristic ?? channelCharacteristics[.fe95Data0052] {
+                    flight.retriesRemaining -= 1
+                    flight.isStageDispatchedToBLE = false
+                    purgeQueuedWrites(forTxID: flight.txID)
+                    inFlightTx = flight
+                    onLog?(.warn, "[FE95/0052] 收到单包 NACK (code=\(bytes[3]))，原密文重试：\(flight.command.summary)")
+                    enqueueBLEWrite(
+                        singlePkt,
+                        for: txChar,
+                        on: peripheral,
+                        txID: flight.txID,
+                        startsAckTimeoutContext: "\(flight.command.summary) [NACK重试]",
+                        startsAckTimeoutDelay: 1.5
+                    )
+                    return
+                }
+                failInFlightTx(reason: "单包 NACK code=\(bytes[3])")
+                return
+            }
+            cancelTxHardDeadline()
+            let needDupAckDrain = flight.hadTimeoutRetransmission
+            if authStep2TxID == flight.txID { authStep2TxID = nil }
+            purgeQueuedWrites(forTxID: flight.txID)
+            inFlightTx = nil
+            if needDupAckDrain {
+                // R2-03 修复：曾发生超时重传的事务成功后短暂排空重复 ACK，防止第二个 ACK 误确认下一命令！
+                enterLateAckQuarantine(duration: 1.6)
+            } else {
+                drainTxQueue()
+            }
 
         case 0x01:
             let subtype = bytes[3]
             switch subtype {
             case 0x01:
+                guard flight.stage == .waitingChunkStartAck else { return }
                 sendTxChunks(indices: nil)
             case 0x00:
+                guard flight.stage == .waitingChunkEndAck else { return }
                 cancelAckTimeout()
-                sendingChunked = false
-                currentTxChunkStream = nil
-                drainTxQueue()
+                cancelTxHardDeadline()
+                let needDupAckDrain = flight.hadTimeoutRetransmission
+                purgeQueuedWrites(forTxID: flight.txID)
+                inFlightTx = nil
+                if needDupAckDrain {
+                    enterLateAckQuarantine(duration: 1.6)
+                } else {
+                    drainTxQueue()
+                }
             case 0x05:
+                guard flight.stage == .waitingChunkEndAck else { return }
+                if flight.nackResendBudget <= 0 || Date() >= flight.hardDeadlineAt {
+                    failInFlightTx(reason: "分片缺片重传次数已达上限或超硬截止时间")
+                    return
+                }
                 var missing: [Int] = []
                 var pos = 4
                 while pos + 1 < bytes.count {
@@ -615,14 +1229,14 @@ final class WatchBLEManager: NSObject, ObservableObject {
                     pos += 2
                 }
                 if !missing.isEmpty {
-                    onLog?(.info, "[FE95/0052] 重传缺失分片: \(missing)")
+                    flight.nackResendBudget -= 1
+                    inFlightTx = flight
+                    onLog?(.info, "[FE95/0052] 重传缺失分片 (\(flight.nackResendBudget) 次预算余量): \(missing)")
                     sendTxChunks(indices: missing)
                 }
             default:
-                cancelAckTimeout()
-                sendingChunked = false
-                currentTxChunkStream = nil
-                drainTxQueue()
+                guard flight.stage == .waitingChunkStartAck || flight.stage == .waitingChunkEndAck else { return }
+                failInFlightTx(reason: "分片通道异常响应 subtype=\(subtype)")
             }
 
         default:
@@ -631,84 +1245,8 @@ final class WatchBLEManager: NSObject, ObservableObject {
     }
 
     private func handleRxChannelNotification(_ data: Data, on peripheral: CBPeripheral) {
-        let bytes = [UInt8](data)
-        guard bytes.count >= 3 else { return }
-        let chunkId = UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
-
-        if chunkId == 0 {
-            let frameType = bytes[2]
-            switch frameType {
-            case 0x02:
-                guard bytes.count >= 4 else { return }
-                writeAckToCharacteristic(Self.singlePacketAck, char: rxCharacteristic, on: peripheral)
-
-                let encFlag = bytes[3]
-                let rawPayload = data.subdata(in: 4..<data.count)
-                if encFlag == 0x01 {
-                    guard let keys = sessionKeys else {
-                        onLog?(.info, "[FE95/0051] 收到旧会话加密推送 (\(rawPayload.count)B)，准备握手同步密钥")
-                        scheduleAutoHandshakeIfReady(delay: 0.2)
-                        return
-                    }
-                    guard let plain = XiaomiCrypto.decryptPayload(rawPayload, keys: keys) else {
-                        onLog?(.warn, "[FE95/0051] AES-CCM 标签校验未通过（可能后台官方 App 刷新过会话），自动重握手恢复")
-                        triggerAutoRehandshakeIfNeeded(reason: "0051 单包解密 MAC 不匹配")
-                        return
-                    }
-                    handleDecryptedWatchCommand(plain)
-                } else {
-                    handleDecryptedWatchCommand(rawPayload)
-                }
-
-            case 0x00:
-                guard bytes.count >= 6 else { return }
-                rxExpectedEncrypted = (bytes[3] == 0x01)
-                rxExpectedChunks = Int(UInt16(bytes[4]) | (UInt16(bytes[5]) << 8))
-                rxChunks.removeAll(keepingCapacity: true)
-                rxMissingRetryCount = 0
-                writeAckToCharacteristic(Self.chunkStartAck, char: rxCharacteristic, on: peripheral)
-                scheduleRxChunkTimeout(on: peripheral)
-                onLog?(.rx, "[FE95/0051] 开始接收多包数据: 共 \(rxExpectedChunks) 片 (encrypted=\(rxExpectedEncrypted))")
-
-            default:
-                break
-            }
-        } else {
-            let idx = Int(chunkId)
-            guard rxExpectedChunks > 0, idx <= rxExpectedChunks else { return }
-            rxChunks[idx] = data.subdata(in: 2..<data.count)
-            scheduleRxChunkTimeout(on: peripheral)
-
-            if rxChunks.count == rxExpectedChunks {
-                cancelRxChunkTimeout()
-                writeAckToCharacteristic(Self.chunkEndAck, char: rxCharacteristic, on: peripheral)
-
-                var fullPayload = Data()
-                for i in 1...rxExpectedChunks {
-                    if let part = rxChunks[i] {
-                        fullPayload.append(part)
-                    }
-                }
-                let wasEncrypted = rxExpectedEncrypted
-                let totalCount = rxExpectedChunks
-                rxExpectedChunks = 0
-                rxChunks.removeAll()
-                rxMissingRetryCount = 0
-
-                if wasEncrypted {
-                    guard let keys = sessionKeys,
-                          let plain = XiaomiCrypto.decryptPayload(fullPayload, keys: keys) else {
-                        onLog?(.warn, "[FE95/0051] 多包分片 (\(totalCount)片/\(fullPayload.count)B) 解密失败，自动重握手恢复")
-                        triggerAutoRehandshakeIfNeeded(reason: "0051 分片解密 MAC 不匹配")
-                        return
-                    }
-                    onLog?(.rx, "[FE95/0051] 多包重组解密成功 (\(totalCount)片 -> \(plain.count)B)")
-                    handleDecryptedWatchCommand(plain)
-                } else {
-                    handleDecryptedWatchCommand(fullPayload)
-                }
-            }
-        }
+        _ = peripheral
+        commandRxChannel.receive(packet: data, sessionKeys: sessionKeys)
     }
 
     private func handleActivityChannelNotification(_ data: Data, on peripheral: CBPeripheral) {
@@ -718,8 +1256,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
 
     private func writeAckToCharacteristic(_ ack: Data, char: CBCharacteristic?, on peripheral: CBPeripheral) {
         guard let char else { return }
-        let writeType: CBCharacteristicWriteType = char.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
-        peripheral.writeValue(ack, for: char, type: writeType)
+        enqueueBLEWrite(ack, for: char, on: peripheral, isPriorityAck: true)
     }
 
     // MARK: - Custom `.bin` Watchface Mass Upload (`4,4` -> `22,0` -> `0xFE95/0x0055`)
@@ -978,11 +1515,15 @@ final class WatchBLEManager: NSObject, ObservableObject {
 
         switch event {
         case .authWatchNonce(let watchNonce, let watchHmac):
+            // R2-05 修复：严格校验当前正处于 Step 1 等待挑战阶段，绝不允许超时失效后的迟到挑战复活认证流程！
+            guard connectionPhase == .authenticating, !isAuthenticated, !isAwaitingAuthConfirm else {
+                onLog?(.info, "[AUTH] 忽略非握手期或重复到达的手表挑战 (phase=\(connectionPhase))")
+                return
+            }
             guard let hexKey = KeychainStore.loadAuthKey(),
                   let keyData = KeychainStore.hexToData(hexKey),
                   let phoneNonce = pendingPhoneNonce else {
-                onLog?(.warn, "[AUTH] 收到手表挑战但本地缺少密钥或 Nonce")
-                connectionPhase = .connected
+                failHandshake(reason: "收到手表挑战但本地缺少密钥或 Nonce")
                 return
             }
 
@@ -997,8 +1538,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
                 watchNonce: watchNonce,
                 watchHmac: watchHmac
             ) else {
-                onLog?(.warn, "[AUTH] 手表 HMAC 校验失败！请确认填入的是当前 Redmi Watch 2 的 32 位 Auth Key")
-                connectionPhase = .connected
+                failHandshake(reason: "手表 HMAC 校验失败！请确认填入的是当前 Redmi Watch 2 的 32 位 Auth Key")
                 onParsedEvent?(event)
                 return
             }
@@ -1009,25 +1549,39 @@ final class WatchBLEManager: NSObject, ObservableObject {
                 phoneNonce: phoneNonce,
                 watchNonce: watchNonce
             ) else {
-                onLog?(.warn, "[AUTH] 构造 Step 2 AppConfirm 失败")
-                connectionPhase = .connected
+                failHandshake(reason: "构造 Step 2 AppConfirm 失败")
                 return
             }
 
             onLog?(.rx, "[AUTH] Step 1 手表 HMAC 验证通过，下发 Step 2 AppConfirm (1,27)…")
+            isAwaitingAuthConfirm = true
+            pendingAuthStep2Insert = true
             pendingFrames.insert(step2, at: 0)
             drainTxQueue()
 
         case .authConfirmed(let status):
-            // 严格对齐 XiaomiCharacteristicV1.reset()：认证确认后重置 L1 发送锁并从 encryptedIndex = 1 起算
-            cancelAckTimeout()
-            waitingAck = false
-            sendingChunked = false
-            currentTxChunkStream = nil
+            // P1-05 + R2-03 修复：严格校验握手状态机与返回码；绝不提前破坏尚未收到 L1 ACK 的 Step 2 传输屏障！
+            guard isAwaitingAuthConfirm, sessionKeys != nil else {
+                onLog?(.info, "[AUTH] 忽略非预期或重复的 authConfirmed (status=\(status.map(String.init) ?? "nil"))")
+                return
+            }
+            if let st = status, st != 0 && st != 1 {
+                failHandshake(reason: "手表拒绝加密认证确认 (status=\(st))")
+                return
+            }
+            cancelHandshakeDeadline()
+            handshakeStartedAt = nil
+            isAwaitingAuthConfirm = false
             isAuthenticated = true
+            sessionAuthenticatedAt = Date()
+            cleanRxMessagesInSession = 0
+            commandRxChannel.requireEncryption = true
             encryptedIndex = 1
+            // 注意：绝不在 authConfirmed 瞬间清零 rehandshakeFailureStreak（需连续稳定通信 >=15s 才清零）；
+            // 若 Step 2 的 L1 ACK 尚未返回，保留 inFlightTx 屏障等待其 ACK 自然完成再推进 initSuite，彻底杜绝 Step 2 迟到 ACK 错认初始化命令！
             connectionPhase = .authenticated
-            onLog?(.rx, "[AUTH] miwear-auth 双向加密认证成功 (status=\(status ?? 1))！正在初始化通知/表盘/电量…")
+            let authedEpoch = sessionEpoch
+            onLog?(.rx, "[AUTH] miwear-auth 双向加密认证成功 (status=\(status ?? 1), epoch=\(authedEpoch))！正在初始化通知/表盘/电量…")
 
             // 1) 先下发轻量级系统查询、解锁通知亮屏（含放行通用通知与高德导航类别）、真表表盘列表 (4,0)、真表闹钟 (17,0) 与勿扰状态 (2,22)
             let initSuite: [K65CommandFrame] = [
@@ -1050,11 +1604,11 @@ final class WatchBLEManager: NSObject, ObservableObject {
             }
             drainTxQueue()
 
-            // 2) 延迟 0.6s 再启动每秒推送的 (8,45) 实时步数/心率流（若处于 0053 同步暂停或用户关闭态则不开启）
+            // 2) 延迟 0.6s 再启动每秒推送的 (8,45) 实时步数/心率流（携带 sessionEpoch 校验）
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                guard let self, self.isAuthenticated else { return }
+                guard let self, self.isAuthenticated, self.sessionEpoch == authedEpoch else { return }
                 guard !self.isRealtimeStreamPausedForActivitySync && self.desiredRealtimeStreamEnabled else { return }
-                self.sendCommand(XiaomiWearProtocol.buildRealTimeStatsEnable(true))
+                self.coalesceRealtimeCommands(enable: true)
             }
 
             onAuthenticated?()
@@ -1161,12 +1715,17 @@ final class WatchBLEManager: NSObject, ObservableObject {
             sendCommand(XiaomiWearProtocol.buildAlarmsQuery())
             onParsedEvent?(event)
 
-        case .realTimeStats(let steps, let calories, let heartRate, let standingHours, _):
-            onLog?(.rx, "[实时流] 步数=\(steps ?? -1) 热量=\(calories ?? -1)kcal 心率=\(heartRate ?? -1)bpm 站立=\(standingHours ?? -1)h")
+        case .realTimeStats(let steps, let calories, let heartRate, let standingHours, _, let isWorkout):
+            let tag = isWorkout ? "运动实时" : "实时流"
+            onLog?(.rx, "[\(tag)] 步数=\(steps ?? -1) 热量=\(calories ?? -1)kcal 心率=\(heartRate ?? -1)bpm 站立=\(standingHours ?? -1)h")
             onParsedEvent?(event)
 
         case .activityFileList(let subtype, let ids, let status, let isMalformed):
             onLog?(.rx, "[健康清单 8,\(subtype)] 收到 \(ids.count) 份原始文件 ID (status=\(status.map(String.init) ?? "-"), malformed=\(isMalformed))")
+            onParsedEvent?(event)
+
+        case .activityFileRequestAck(let status):
+            onLog?(.rx, "[健康文件响应 8,3] status=\(status.map(String.init) ?? "0")")
             onParsedEvent?(event)
 
         case .callControlFromWatch(let subtype):
@@ -1203,8 +1762,17 @@ final class WatchBLEManager: NSObject, ObservableObject {
     // MARK: - Cleanup & Helpers
 
     private func clearLiveChannels() {
+        cancelScheduledRehandshake()
+        cancelHandshakeDeadline()
         cancelAckTimeout()
-        cancelRxChunkTimeout()
+        cancelTxHardDeadline()
+        cancelTxQuarantine()
+        sessionEpoch &+= 1
+        authStep2TxID = nil
+        pendingAuthStep2Insert = false
+        handshakeStartedAt = nil
+        sessionAuthenticatedAt = nil
+        cleanRxMessagesInSession = 0
         channelCharacteristics.removeAll()
         safeReadCharacteristics.removeAll()
         availableWriteChannels.removeAll()
@@ -1215,19 +1783,20 @@ final class WatchBLEManager: NSObject, ObservableObject {
         uploadCharacteristic = nil
         rxNotifyEnabled = false
         txNotifyEnabled = false
+        activityChannelState = .notFound
+        onActivityChannelReadyChanged?(false)
         autoHandshakeScheduled = false
         isAuthenticated = false
+        isAwaitingAuthConfirm = false
         sessionKeys = nil
         pendingPhoneNonce = nil
         encryptedIndex = 1
         pendingFrames.removeAll()
         deferredEncryptedFrames.removeAll()
-        waitingAck = false
-        sendingChunked = false
-        currentTxChunkStream = nil
-        rxExpectedChunks = 0
-        rxChunks.removeAll()
-        rxMissingRetryCount = 0
+        inFlightTx = nil
+        writeBackpressureQueue.removeAll()
+        commandRxChannel.requireEncryption = false
+        commandRxChannel.reset(incrementGeneration: true)
         activityRxChannel.reset(incrementGeneration: true)
         cancelWatchfaceUpload(status: nil)
     }
@@ -1472,8 +2041,12 @@ extension WatchBLEManager: CBPeripheralDelegate {
                 case K65UUID.miWearActivitySIG: // 0x0053
                     activityCharacteristic = char
                     if char.properties.contains(.notify) {
+                        activityChannelState = .subscribing
                         peripheral.setNotifyValue(true, for: char)
-                        onLog?(.info, "已订阅运动健康分片通道: FE95/0053")
+                        onLog?(.info, "正在订阅运动健康分片通道: FE95/0053…")
+                    } else {
+                        activityChannelState = .failed("FE95/0053 缺少 Notify 属性")
+                        onActivityChannelReadyChanged?(false)
                     }
                 case K65UUID.miWearUploadSIG: // 0x0055
                     uploadCharacteristic = char
@@ -1488,20 +2061,45 @@ extension WatchBLEManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral.identifier == activePeripheral?.identifier else { return }
         if let error {
             onLog?(.warn, "订阅 Notify 失败 (\(shortUUID(characteristic.uuid))): \(error.localizedDescription)")
+            if characteristic.uuid == K65UUID.miWearActivitySIG {
+                DispatchQueue.main.async {
+                    self.activityChannelState = .failed(error.localizedDescription)
+                    self.onActivityChannelReadyChanged?(false)
+                }
+            }
             return
         }
         if characteristic.uuid == K65UUID.miWearAuthSIG {
             rxNotifyEnabled = characteristic.isNotifying
         } else if characteristic.uuid == K65UUID.miWearDataSIG {
             txNotifyEnabled = characteristic.isNotifying
+        } else if characteristic.uuid == K65UUID.miWearActivitySIG {
+            let ready = characteristic.isNotifying
+            DispatchQueue.main.async {
+                self.activityChannelState = ready ? .ready : .failed("FE95/0053 Notify 未激活")
+                self.onLog?(.rx, ready ? "FE95/0053 原始健康通道 Notify 订阅确认就绪" : "FE95/0053 Notify 已关闭")
+                self.onActivityChannelReadyChanged?(ready)
+            }
         }
 
         if rxNotifyEnabled && txNotifyEnabled {
             DispatchQueue.main.async {
                 self.scheduleAutoHandshakeIfReady(delay: 0.3)
             }
+        }
+    }
+
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        let readyID = peripheral.identifier
+        let readyEpoch = sessionEpoch
+        DispatchQueue.main.async {
+            guard self.activePeripheral?.identifier == readyID,
+                  peripheral.state == .connected,
+                  self.sessionEpoch == readyEpoch else { return }
+            self.flushBLEWriteQueue(on: peripheral)
         }
     }
 
@@ -1580,7 +2178,9 @@ extension WatchBLEManager: CBPeripheralDelegate {
         }
 
         if characteristic.service?.uuid == K65UUID.xiaomiService {
+            let expectedID = peripheral.identifier
             DispatchQueue.main.async {
+                guard self.activePeripheral?.identifier == expectedID else { return }
                 switch characteristic.uuid {
                 case K65UUID.miWearDataSIG:
                     self.handleTxChannelNotification(value)

@@ -25,20 +25,29 @@ final class AppState: ObservableObject {
     }
 
     @Published var stageMapping: SleepStageEnumMapping = SleepStageEnumMapping() { didSet { persistStageMapping() } }
-    @Published var sleepNights: [SleepNightSummary] = SleepNightSummary.sampleNights()
-    @Published var dailySnapshot: DailyHealthSnapshot = .sample
+    @Published var sleepNights: [SleepNightSummary] = []
+    @Published var selectedSleepNightID: UUID? = nil
+    @Published var showExperimentalSleepRefinement: Bool = false
+    @Published var dailySnapshot: DailyHealthSnapshot = .empty()
 
     @Published var isSyncingBLE: Bool = false
     @Published var isSyncingHealthKit: Bool = false
     @Published var isReadingHealthKit: Bool = false
     @Published var isFindingWatch: Bool = false
-    @Published var healthDataSource: HealthDataSource = .demoPreview
-    @Published var lastSyncText: String = "点击「一键同步手表」拉取真机实时数据"
+    @Published var healthDataSource: HealthDataSource = .emptyWaitingSync
+    @Published var sleepSyncStatus: SleepSyncStatus = .idle
+    /// 独立记录最近一次 0053 传输失败/中止原因（绝不因离线重算或跨午夜自动重算被抹除！）
+    @Published var lastTransferFailureReason: String? = nil
+    @Published var lastSyncText: String = "点击「一键同步手表」拉取真机数据"
     @Published var logs: [BLELogEntry] = []
     @Published var refinedWatchReport: HealthSignalRefinementEngine.RefinedWatchReport? = nil
 
     var hasLiveWatchHealthData: Bool {
         healthDataSource == .watchBLELive
+    }
+
+    var hasRealWatchHealthData: Bool {
+        healthDataSource == .watchBLELive || healthDataSource == .watchCached
     }
 
     @Published var showPairingSheet: Bool = false
@@ -66,7 +75,17 @@ final class AppState: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var toastDismissTask: Task<Void, Never>?
     private var findWatchStopTask: Task<Void, Never>?
-    private var archiveReprocessTask: Task<Void, Never>?
+    private var archiveReprocessTask: Task<(HealthSignalRefinementEngine.ArchiveProcessingOutput, [String: RawHealthArchive.ParseDiagnostic])?, Never>?
+    private var autoSyncTask: Task<Void, Never>?
+    private var reprocessGeneration: UInt64 = 0
+    private var pendingAutoSyncGeneration: UInt64? = nil
+    private var inFlightAutoSyncGeneration: UInt64? = nil
+    private var completedAutoSyncGeneration: UInt64 = 0
+    /// 按 `SyncReport.transferID` 严格去重，确保每份传输报告在多 waiter / 取消兜底 / 独立回调下有且仅有唯一一次收尾！
+    private var claimedTransferIDs = Set<UInt64>()
+    private let cacheWriteQueue = DispatchQueue(label: "com.glacierwatch.healthcache", qos: .utility)
+    private var pendingCacheSnapshot: PersistedHealthCache? = nil
+    private var cacheFlushScheduled: Bool = false
     private var activeNavCardID: UInt32 = 9527
     private var pendingWatchfaceSwitchIndex: Int? = nil
 
@@ -152,6 +171,9 @@ final class AppState: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.activityTransfer.cancel(reason: "手表蓝牙连接断开")
+                if self.healthDataSource == .watchBLELive {
+                    self.healthDataSource = .watchCached
+                }
                 if self.settings.disconnectAlertEnabled {
                     self.notifications.fireWatchDisconnectAlert(deviceName: name)
                 }
@@ -174,11 +196,50 @@ final class AppState: ObservableObject {
             }
         }
 
+        ble.onActivityFrameAborted = { [weak self] reason in
+            Task { @MainActor in
+                self?.activityTransfer.handleL1FrameAborted(reason: reason)
+            }
+        }
+
+        ble.onActivityChannelReadyChanged = { [weak self] ready in
+            guard ready else { return }
+            Task { @MainActor in
+                self?.retryPendingAutoSyncIfNeeded()
+            }
+        }
+
         ble.onRehandshakeStarted = { [weak self] reason in
             Task { @MainActor in
                 self?.activityTransfer.cancel(reason: "加密会话重握手：\(reason)")
             }
         }
+
+        ble.onAuthenticated = { [weak self] in
+            Task { @MainActor in
+                self?.scheduleAutoSyncAfterAuthentication()
+            }
+        }
+
+        ble.onCommandDeliveryFailed = { [weak self] cmd, reason in
+            Task { @MainActor in
+                self?.appendLog(.warn, "[BLE投递失败] \(cmd.summary)：\(reason)")
+            }
+        }
+
+        // P0-2 修复：监听跨午夜时间变更与 App 回到前台，立即滚动清零自然日累计指标
+        NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.handleDayBoundaryCheck() }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.handleDayBoundaryCheck() }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.flushPendingHealthCacheNow() }
+            .store(in: &cancellables)
 
         activityTransfer.onSendCommand = { [weak self] frame in
             self?.ble.sendCommand(frame)
@@ -199,7 +260,25 @@ final class AppState: ObservableObject {
         activityTransfer.onSyncFinished = { [weak self] report in
             Task { @MainActor in
                 guard let self else { return }
-                self.reprocessRawHealthArchive(announceToast: report.savedFiles > 0)
+                // 按 transferID 原子认领唯一收尾权：已被 syncAsync 认领则直接跳过，未认领（独立 startSync 或 waiter 全取消）则由此兜底完成！
+                guard self.claimTransferFinalization(report.transferID) else { return }
+                if report.isPartialFailure {
+                    self.lastTransferFailureReason = "0053 拉取部分失败（未取得 \(report.skippedOrFailedFiles.count) / 列表失败 \(report.listFailures) / 落盘失败 \(report.storageFailures)）"
+                } else if self.ble.connectionPhase.isEncryptedReady {
+                    self.lastTransferFailureReason = nil
+                }
+                // R2-07 修复：与等待返回路径共享同一严格成功门禁（报告代际匹配 + 当前代际匹配 + 非部分失败 + 加密就绪）
+                if let reportGen = report.sessionGeneration {
+                    _ = self.recordSuccessfulTransferCompletionIfEligible(report: report, expectedGen: reportGen)
+                }
+                await self.reprocessRawHealthArchiveAsync(
+                    announceToast: report.savedFiles > 0,
+                    transferReport: report
+                )
+                // R2-07 修复：仅当存在更新代际的 pending（绝非本次刚失败的同一代际）时才推进补评估，彻底杜绝失败自循环！
+                if let nextPending = self.pendingAutoSyncGeneration, nextPending != report.sessionGeneration {
+                    self.retryPendingAutoSyncIfNeeded()
+                }
             }
         }
 
@@ -214,73 +293,110 @@ final class AppState: ObservableObject {
     // MARK: - Live Watch Event Synchronization
 
     private func handleIncomingWatchEvent(_ event: XiaomiParsedEvent) {
-        let nowStr = Self.shortTimeFormatter.string(from: Date())
+        let now = Date()
+        let nowStr = Self.shortTimeFormatter.string(from: now)
         switch event {
         case .authConfirmed:
-            healthDataSource = .watchBLELive
+            // P0-01 修复：绝不在握手成功但尚未收到真实健康数据前把 healthDataSource 标为 .watchBLELive
             lastSyncText = "加密直连就绪 \(nowStr) · 正在同步手表数据…"
-            showToast("Redmi Watch 2 加密握手成功，正在全量同步", icon: "checkmark.shield.fill")
+            showToast("Redmi Watch 2 加密握手成功，正在同步健康数据", icon: "checkmark.shield.fill")
 
         case .battery(let level, let isCharging):
             var snap = dailySnapshot
-            snap.batteryPercent = level
+            _ = snap.rollOverDayIfNeeded(now: now)
+            snap.batteryPercent = max(0, min(100, level))
             snap.hasRealBatteryTelemetry = true
-            snap.estimatedDaysRemaining = max(1, Int((Double(level) / 100.0 * 11.0).rounded()))
+            snap.estimatedDaysRemaining = max(1, Int((Double(snap.batteryPercent) / 100.0 * 11.0).rounded()))
             dailySnapshot = snap
-            healthDataSource = .watchBLELive
+            persistHealthCache()
             let chargeTag = (isCharging ?? ble.hardwareInfo.isCharging) ? " · 充电中" : ""
-            lastSyncText = "手表实时 \(nowStr) · 电量 \(level)%\(chargeTag)"
+            if !hasLiveWatchHealthData {
+                lastSyncText = "手表已连 \(nowStr) · 电量 \(snap.batteryPercent)%\(chargeTag)"
+            }
 
         case .basicDeviceState(let isCharging, let batteryLevel, _, _):
-            if let lvl = batteryLevel, lvl > 0 {
+            if let lvl = batteryLevel, lvl > 0 && lvl <= 100 {
                 var snap = dailySnapshot
-                snap.batteryPercent = max(0, min(100, lvl))
+                _ = snap.rollOverDayIfNeeded(now: now)
+                snap.batteryPercent = lvl
                 snap.hasRealBatteryTelemetry = true
-                snap.estimatedDaysRemaining = max(1, Int((Double(snap.batteryPercent) / 100.0 * 11.0).rounded()))
+                snap.estimatedDaysRemaining = max(1, Int((Double(lvl) / 100.0 * 11.0).rounded()))
                 dailySnapshot = snap
+                persistHealthCache()
             }
-            healthDataSource = .watchBLELive
             let chargeTag = isCharging ? " · 充电中" : ""
-            lastSyncText = "手表实时 \(nowStr) · 电量 \(dailySnapshot.batteryPercent)%\(chargeTag)"
+            if !hasLiveWatchHealthData && dailySnapshot.hasRealBatteryTelemetry {
+                lastSyncText = "手表已连 \(nowStr) · 电量 \(dailySnapshot.batteryPercent)%\(chargeTag)"
+            }
 
         case .deviceInfo(_, let firmware, let model):
-            healthDataSource = .watchBLELive
-            if !firmware.isEmpty {
-                lastSyncText = "手表实时 \(nowStr) · \(model.isEmpty ? "K65" : model) v\(firmware)"
+            if !firmware.isEmpty && !hasLiveWatchHealthData {
+                lastSyncText = "手表已连 \(nowStr) · \(model.isEmpty ? "K65" : model) v\(firmware)"
             }
 
-        case .realTimeStats(let steps, let calories, let heartRate, let standingHours, let distanceMeters):
+        case .realTimeStats(let steps, let calories, let heartRate, let standingHours, let distanceMeters, let isWorkoutScope):
             var snap = dailySnapshot
-            if let steps, steps >= 0 {
-                snap.todaySteps = steps
-                if distanceMeters == nil {
-                    snap.distanceKm = (Double(steps) * 0.00072 * 10.0).rounded() / 10.0
-                }
-            }
-            if let calories, calories >= 0 {
-                snap.activeCalories = calories
-            }
+            _ = snap.rollOverDayIfNeeded(now: now)
+            var receivedHealthMetric = false
+
             if let heartRate, heartRate > 25 && heartRate < 240 {
                 snap.currentHeartRate = heartRate
-                if snap.heartRateHistory.last != heartRate {
-                    snap.heartRateHistory.append(heartRate)
-                    if snap.heartRateHistory.count > 16 {
-                        snap.heartRateHistory.removeFirst(snap.heartRateHistory.count - 16)
+                snap.currentHeartRateMeasuredAt = now
+                snap.hasRealHeartRate = true
+                receivedHealthMetric = true
+                snap.timedHeartRateHistory = Self.mergeTimedHeartRateHistory(
+                    existing: snap.timedHeartRateHistory,
+                    incoming: [TimedHeartRatePoint(timestamp: now, bpm: heartRate)]
+                )
+                snap.heartRateHistory = snap.timedHeartRateHistory.map(\.bpm)
+            }
+
+            // P1-16 修复：(8,50) 单次运动实时包绝不覆盖全日步数/卡路里/距离/站立；每个指标独立记录手表来源与时间戳
+            if !isWorkoutScope {
+                if let steps, steps >= 0 {
+                    snap.todaySteps = steps
+                    snap.hasRealSteps = true
+                    snap.stepsMeasuredAt = now
+                    receivedHealthMetric = true
+                    if !snap.hasRealDistance && distanceMeters == nil {
+                        snap.distanceKm = (Double(steps) * 0.00072 * 10.0).rounded() / 10.0
                     }
                 }
+                if let distM = distanceMeters, distM >= 0 {
+                    snap.distanceKm = (Double(distM) / 1000.0 * 10.0).rounded() / 10.0
+                    snap.hasRealDistance = true
+                    snap.distanceMeasuredAt = now
+                    receivedHealthMetric = true
+                }
+                if let calories, calories >= 0 {
+                    snap.activeCalories = calories
+                    snap.hasWatchCalories = true
+                    snap.caloriesMeasuredAt = now
+                    receivedHealthMetric = true
+                }
+                if let standingHours, standingHours >= 0 {
+                    snap.standHours = standingHours
+                    snap.hasWatchStandHours = true
+                    snap.standHoursMeasuredAt = now
+                    receivedHealthMetric = true
+                }
             }
-            if let standingHours, standingHours >= 0 {
-                snap.standHours = standingHours
+
+            if receivedHealthMetric {
+                snap.lastWatchMetricSyncAt = now
+                dailySnapshot = snap
+                healthDataSource = .watchBLELive
+                let hrPart = snap.hasRealHeartRate ? " · 心率 \(snap.currentHeartRate)" : ""
+                let stepPart = snap.hasRealSteps ? "\(snap.todaySteps) 步" : "实时体征"
+                lastSyncText = "手表实时 \(nowStr) · \(stepPart)\(hrPart)"
+                persistHealthCache()
             }
-            if let distM = distanceMeters, distM > 0 {
-                snap.distanceKm = (Double(distM) / 1000.0 * 10.0).rounded() / 10.0
-            }
-            dailySnapshot = snap
-            healthDataSource = .watchBLELive
-            lastSyncText = "手表实时 \(nowStr) · \(snap.todaySteps) 步 · 心率 \(snap.currentHeartRate)"
 
         case .activityFileList(let subtype, let ids, let status, let isMalformed):
             activityTransfer.handleFileListResponse(subtype: subtype, ids: ids, status: status, isMalformed: isMalformed)
+
+        case .activityFileRequestAck(let status):
+            activityTransfer.handleFileRequestAck(status: status)
 
         case .watchfaceList(let items):
             if let active = items.first(where: \.isActive) {
@@ -338,8 +454,20 @@ final class AppState: ObservableObject {
         }
     }
 
-    var activeSleepNight: SleepNightSummary {
-        sleepNights.first ?? SleepNightSummary.sampleNights()[0]
+    /// 当前选中的睡眠记录（无真实睡眠数据时诚实返回 nil，绝不回退演示假数据！）
+    var activeSleepNight: SleepNightSummary? {
+        if let selectedID = selectedSleepNightID,
+           let selected = sleepNights.first(where: { $0.id == selectedID }) {
+            return selected
+        }
+        return sleepNights.first(where: { !$0.isNap && ($0.source == .watchOriginal || $0.source == .watchRefined) })
+            ?? sleepNights.first(where: { !$0.isNap })
+            ?? sleepNights.first
+    }
+
+    func selectSleepNight(_ night: SleepNightSummary) {
+        haptic(.light)
+        selectedSleepNightID = night.id
     }
 
     var bodyBattery: BodyBatterySummary {
@@ -407,22 +535,199 @@ final class AppState: ObservableObject {
         await syncAllFromWatchAsync()
     }
 
-    /// 零二次确认一键全量同步手表数据：电量、充电/佩戴状态、固件、实时步数/热量/心率、真表表盘列表与时间校准
+    /// 跨午夜或回到前台时主动滚动自然日，防止持续开屏下昨日累计值滞留到今日
+    private func handleDayBoundaryCheck() {
+        var snap = dailySnapshot
+        if snap.rollOverDayIfNeeded(now: Date()) {
+            dailySnapshot = snap
+            lastSyncText = "新的一天已清零 · 等待同步手表"
+            persistHealthCache()
+            if !rawArchive.entries.isEmpty {
+                reprocessRawHealthArchive(announceToast: false)
+            }
+        }
+    }
+
+    /// 加密握手完成后记录待同步代际，并尝试启动增量 0053 自动同步（区分 pending / inFlight / completed，绝不永久漏同步！）
+    private func scheduleAutoSyncAfterAuthentication() {
+        let gen = ble.activitySessionGeneration
+        guard gen != completedAutoSyncGeneration && gen != inFlightAutoSyncGeneration else { return }
+        pendingAutoSyncGeneration = gen
+        retryPendingAutoSyncIfNeeded()
+    }
+
+    /// 严格按 `transferID` 认领唯一收尾权（`@MainActor` 同步执行，单调无淘汰保留，进程全生命周期内确保每个 transferID 至多认领一次）
+    private func claimTransferFinalization(_ transferID: UInt64) -> Bool {
+        claimedTransferIDs.insert(transferID).inserted
+    }
+
+    /// 统一 0053 同步完成门禁：仅当报告代际与预期/当前会话代际严格一致、非部分失败且会话仍加密就绪时才消费 pending 代际
+    @discardableResult
+    private func recordSuccessfulTransferCompletionIfEligible(
+        report: XiaomiActivityTransferCoordinator.SyncReport,
+        expectedGen: UInt64
+    ) -> Bool {
+        guard let reportGen = report.sessionGeneration,
+              reportGen == expectedGen,
+              reportGen == ble.activitySessionGeneration,
+              !report.isPartialFailure,
+              ble.connectionPhase.isEncryptedReady else {
+            return false
+        }
+        completedAutoSyncGeneration = reportGen
+        if pendingAutoSyncGeneration == reportGen {
+            pendingAutoSyncGeneration = nil
+        }
+        return true
+    }
+
+    private func retryPendingAutoSyncIfNeeded() {
+        guard let gen = pendingAutoSyncGeneration else { return }
+        guard ble.connectionPhase.isEncryptedReady,
+              ble.activitySessionGeneration == gen else {
+            return
+        }
+        // R2-07 修复：仅在确定已完成时消费 pending；正在执行中时绝不提前清零 pending！
+        if gen == completedAutoSyncGeneration {
+            pendingAutoSyncGeneration = nil
+            return
+        }
+        guard gen != inFlightAutoSyncGeneration else { return }
+        guard !isSyncingBLE && !activityTransfer.phase.isRunning else {
+            // 手动同步或已有传输正在进行：保留 pendingAutoSyncGeneration，待其结束后自动补评估
+            return
+        }
+
+        inFlightAutoSyncGeneration = gen
+        autoSyncTask?.cancel()
+        autoSyncTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.inFlightAutoSyncGeneration == gen {
+                    self.inFlightAutoSyncGeneration = nil
+                }
+                // R2-07 修复：若在旧任务退出/取消期间产生了更新代际的 pending，在释放 inFlight 后立即推进补评估（绝不自循环重试同一失败代际）
+                if let nextPending = self.pendingAutoSyncGeneration, nextPending != gen {
+                    self.retryPendingAutoSyncIfNeeded()
+                }
+            }
+
+            let ready = await self.waitForActivityChannelReady(timeoutSeconds: 3.0)
+            guard !Task.isCancelled,
+                  self.ble.connectionPhase.isEncryptedReady,
+                  self.ble.activitySessionGeneration == gen,
+                  !self.isSyncingBLE,
+                  !self.activityTransfer.phase.isRunning else {
+                return
+            }
+            guard ready else {
+                // 保留 pendingAutoSyncGeneration，待 onActivityChannelReadyChanged(true) 时自动补拉！
+                self.appendLog(.warn, "[自动同步] 0053 通知通道暂未就绪，将在通道就绪回调后自动补拉")
+                return
+            }
+
+            self.sleepSyncStatus = .syncing(detail: "加密会话已就绪，正在自动同步手表睡眠与健康文件…")
+            let report = await self.activityTransfer.syncAsync(
+                archive: self.rawArchive,
+                deviceModel: self.ble.hardwareInfo.modelCode ?? "midr.watch.k65",
+                firmwareVersion: self.ble.hardwareInfo.firmwareVersion,
+                sessionGeneration: gen,
+                pauseRealtimeStream: true
+            )
+            guard !Task.isCancelled else { return }
+            if let report {
+                guard self.claimTransferFinalization(report.transferID) else { return }
+                if report.isPartialFailure {
+                    self.lastTransferFailureReason = "自动 0053 拉取部分失败（未取得 \(report.skippedOrFailedFiles.count) / 列表失败 \(report.listFailures) / 落盘失败 \(report.storageFailures)）"
+                } else if self.ble.connectionPhase.isEncryptedReady {
+                    self.lastTransferFailureReason = nil
+                }
+                // R2-07 修复：仅严格满足成功门禁时才消费 pendingAutoSyncGeneration（部分失败或代际变更绝不提前消费！）
+                _ = self.recordSuccessfulTransferCompletionIfEligible(report: report, expectedGen: gen)
+                await self.reprocessRawHealthArchiveAsync(
+                    announceToast: false,
+                    transferReport: report,
+                    transferWasAborted: false
+                )
+            } else {
+                self.lastTransferFailureReason = "自动 0053 同步被中断或断开"
+                self.sleepSyncStatus = .failed(reason: "自动 0053 同步被中断或断开")
+            }
+        }
+    }
+
+    private func waitForEncryptedReady(timeoutSeconds: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !Task.isCancelled && Date() < deadline {
+            if ble.connectionPhase.isEncryptedReady { return true }
+            if ble.connectionPhase == .disconnected || ble.connectionPhase == .demoPreview { return false }
+            do {
+                try await Task.sleep(nanoseconds: 150_000_000)
+            } catch {
+                return false
+            }
+        }
+        return !Task.isCancelled && ble.connectionPhase.isEncryptedReady
+    }
+
+    private func waitForActivityChannelReady(timeoutSeconds: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !Task.isCancelled && Date() < deadline {
+            if ble.isActivityChannelReady { return true }
+            if !ble.connectionPhase.isLiveConnected { return false }
+            do {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            } catch {
+                return false
+            }
+        }
+        return !Task.isCancelled && ble.isActivityChannelReady
+    }
+
+    /// 零二次确认一键全量同步手表数据：真正串联「直连 -> 强制打破冲突暂停重握手 -> 0053 通道就绪 -> 原始健康与睡眠文件拉取 -> 后台精算 -> 诚实报告」
     func syncAllFromWatchAsync() async {
         guard !isSyncingBLE else { return }
         haptic(.medium)
         isSyncingBLE = true
-        defer { isSyncingBLE = false }
+        autoSyncTask?.cancel()
+        defer {
+            isSyncingBLE = false
+            retryPendingAutoSyncIfNeeded()
+        }
 
-        // 若当前尚未连接蓝牙，先尝试从 iOS 共享 GATT 池零断连自动取回并直连 Redmi Watch 2
+        if dailySnapshot.rollOverDayIfNeeded() {
+            persistHealthCache()
+        }
+
+        // 1) 若当前尚未连接蓝牙，先从 iOS 系统共享 GATT 池同步取回已连 K65 并发起直连
         if !ble.connectionPhase.isLiveConnected {
-            _ = ble.retrieveSystemConnectedWatches()
-            if let target = ble.discoveredDevices.first(where: { $0.isSystemConnected || $0.isK65Matched }) {
+            let systemConnected = ble.retrieveSystemConnectedWatches(autoConnectIfKeyPresent: false)
+            if let target = systemConnected.first(where: { $0.isSystemConnected || $0.isK65Matched })
+                ?? ble.discoveredDevices.first(where: { $0.isSystemConnected || $0.isK65Matched }) {
                 ble.connect(deviceID: target.id)
             }
         }
 
-        if ble.connectionPhase.isLiveConnected {
+        // 2) R2-05 修复：若因冲突暂停、未加密、或握手已陈旧滞留，由用户手动同步显式重置并重建加密会话！
+        let hasKey = KeychainStore.loadAuthKey() != nil
+        if hasKey && ble.connectionPhase.isLiveConnected && (!ble.connectionPhase.isEncryptedReady || ble.sessionContentionWarning != nil) {
+            if !ble.isFreshHandshakeInProgress || ble.sessionContentionWarning != nil {
+                ble.forceManualRehandshake()
+            }
+        }
+
+        var encryptedReady = ble.connectionPhase.isEncryptedReady
+        if !encryptedReady && (ble.connectionPhase.isLiveConnected || ble.connectionPhase == .connecting) {
+            lastSyncText = "正在建立加密会话…"
+            encryptedReady = await waitForEncryptedReady(timeoutSeconds: 8.0)
+        }
+
+        var transferReport: XiaomiActivityTransferCoordinator.SyncReport? = nil
+        var transferWasAborted = false
+        var channelReady = false
+
+        if encryptedReady {
+            // 3) 刷新设备系统信息与实时流
             let syncSuite: [K65CommandFrame] = [
                 XiaomiWearProtocol.buildBatteryQuery(),
                 XiaomiWearProtocol.buildBasicDeviceStateQuery(),
@@ -433,39 +738,97 @@ final class AppState: ObservableObject {
                 XiaomiWearProtocol.buildCurrentTimeSync()
             ]
             ble.enqueueCommands(syncSuite)
-            // 统一由 BLE 实时流门控处理：0053 同步暂停期间绝不强行重开 (8,45)
             ble.requestRealtimeStreamEnabled(true)
 
-            // 若已完成加密握手且当前无 0053 拉取任务，串联启动无损原始健康文件拉取
-            if ble.connectionPhase.isEncryptedReady && !activityTransfer.phase.isRunning {
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 900_000_000)
-                    if self.ble.connectionPhase.isEncryptedReady && !self.activityTransfer.phase.isRunning {
-                        self.syncRawHealthFiles(silentIfDisconnected: true)
+            // 4) 等待 0053 通知通道订阅就绪，再真正 await 完整 0053 原始健康与睡眠文件传输
+            sleepSyncStatus = .syncing(detail: "正在等待 0053 原始健康通道就绪…")
+            channelReady = await waitForActivityChannelReady(timeoutSeconds: 3.0)
+            if channelReady {
+                let gen = ble.activitySessionGeneration
+                sleepSyncStatus = .syncing(detail: "正在拉取手表睡眠与原始健康文件…")
+                transferReport = await activityTransfer.syncAsync(
+                    archive: rawArchive,
+                    deviceModel: ble.hardwareInfo.modelCode ?? "midr.watch.k65",
+                    firmwareVersion: ble.hardwareInfo.firmwareVersion,
+                    sessionGeneration: gen,
+                    pauseRealtimeStream: true
+                )
+                guard !Task.isCancelled else { return }
+                if let report = transferReport {
+                    if claimTransferFinalization(report.transferID) {
+                        _ = recordSuccessfulTransferCompletionIfEligible(report: report, expectedGen: gen)
+                        await reprocessRawHealthArchiveAsync(
+                            announceToast: false,
+                            transferReport: report,
+                            transferWasAborted: false
+                        )
                     }
+                } else {
+                    transferWasAborted = true
+                    await reprocessRawHealthArchiveAsync(
+                        announceToast: false,
+                        transferReport: nil,
+                        transferWasAborted: true
+                    )
                 }
+            } else {
+                sleepSyncStatus = .failed(reason: "手表 0053 健康通道未就绪（请稍候重试或检查小米运动健康并发占用）")
+                appendLog(.warn, "[全量同步] 0053 通知通道在 3 秒内未就绪，跳过文件拉取")
             }
         }
 
         #if !FREE_SIGN_NO_HEALTHKIT
-        if healthKit.isAuthorized || healthDataSource == .appleHealthHistory {
+        if healthKit.isAuthorized {
             await refreshFromAppleHealth(silent: true)
         }
         #endif
 
-        try? await Task.sleep(nanoseconds: 600_000_000)
+        // P1-12 修复：完成前重新核验会话连通性、传输中止及部分失败，绝不用旧缓存掩盖本次失败！
         let nowStr = Self.shortTimeFormatter.string(from: Date())
+        let stillEncrypted = ble.connectionPhase.isEncryptedReady
 
-        if ble.connectionPhase.isEncryptedReady || healthDataSource == .watchBLELive {
-            lastSyncText = "已同步手表 \(nowStr) · 电量 \(dailySnapshot.batteryPercent)% · \(dailySnapshot.todaySteps) 步"
-            showToast(
-                "已同步手表：电量 \(dailySnapshot.batteryPercent)% · \(dailySnapshot.todaySteps) 步 · 心率 \(dailySnapshot.currentHeartRate)",
-                icon: "arrow.triangle.2.circlepath.circle.fill"
-            )
+        if encryptedReady {
+            let batPart = dailySnapshot.hasRealBatteryTelemetry ? "电量 \(dailySnapshot.batteryPercent)%" : "电量--"
+            let stepPart = dailySnapshot.hasRealSteps ? "\(dailySnapshot.todaySteps) 步" : "步数待更新"
+
+            if !stillEncrypted || transferWasAborted {
+                let reason = !stillEncrypted ? "同步期间手表连接中断" : "0053 文件同步被取消或中止"
+                lastTransferFailureReason = reason
+                sleepSyncStatus = .failed(reason: reason)
+                lastSyncText = "同步中断 \(nowStr) · \(reason)"
+                showToast("同步未完成：\(reason)", icon: "exclamationmark.triangle.fill")
+            } else if !channelReady {
+                lastTransferFailureReason = "0053 原始健康通道未就绪"
+                lastSyncText = "部分同步 \(nowStr) · \(batPart) · 0053 未就绪"
+                showToast("设备已连，但 0053 健康通道未就绪，睡眠文件未拉取", icon: "exclamationmark.triangle.fill")
+            } else if let tr = transferReport, tr.isPartialFailure {
+                let detail = "未取得 \(tr.skippedOrFailedFiles.count) / 列表失败 \(tr.listFailures) / 落盘失败 \(tr.storageFailures)"
+                lastTransferFailureReason = detail
+                lastSyncText = "部分同步异常 \(nowStr) · \(detail)"
+                showToast("手表文件部分同步失败（\(detail)），请靠近手表重试", icon: "exclamationmark.triangle.fill")
+            } else {
+                lastTransferFailureReason = nil
+                let sleepPart: String
+                if let night = activeSleepNight {
+                    sleepPart = night.isBedWindowOnly ? "就寝\(night.compactDuration)" : "睡眠 \(night.compactDuration)"
+                } else if case .unsupportedFormat(let vers) = sleepSyncStatus {
+                    sleepPart = "睡眠格式待适配(\(vers.joined(separator: ",")))"
+                } else {
+                    sleepPart = "手表暂无新睡眠文件"
+                }
+                lastSyncText = "同步完成 \(nowStr) · \(batPart) · \(stepPart) · \(sleepPart)"
+                showToast(
+                    "同步完成：\(batPart) · \(stepPart) · \(sleepPart)",
+                    icon: activeSleepNight != nil ? "arrow.triangle.2.circlepath.circle.fill" : "exclamationmark.circle.fill"
+                )
+            }
+        } else if let contention = ble.sessionContentionWarning {
+            lastSyncText = "同步受阻 \(nowStr) · 会话冲突"
+            showToast(contention, icon: "exclamationmark.triangle.fill")
         } else if ble.connectionPhase == .connecting || ble.connectionPhase == .authenticating {
-            lastSyncText = "正在握手同步 \(nowStr) · Redmi Watch 2"
-            showToast("正在与手表建立加密会话并自动同步全量数据…", icon: "dot.radiowaves.left.and.right")
-        } else if KeychainStore.loadAuthKey() == nil {
+            lastSyncText = "仍在等待手表握手 \(nowStr)"
+            showToast("手表加密握手超时，请靠近手表或关闭小米运动健康后重试", icon: "dot.radiowaves.left.and.right")
+        } else if !hasKey {
             showToast("请先点右上角「蓝牙配对」填入 32 位 Auth Key", icon: "key.fill")
         } else if healthDataSource == .appleHealthHistory {
             lastSyncText = "已刷新健康 \(nowStr) · 等待连接手表"
@@ -915,9 +1278,9 @@ final class AppState: ObservableObject {
             applyHealthKitHistory(history)
             let nowStr = Self.shortTimeFormatter.string(from: Date())
             if history.matchedMetricsCount > 0 {
-                if healthDataSource != .watchBLELive {
+                if healthDataSource == .emptyWaitingSync || healthDataSource == .demoPreview {
                     healthDataSource = .appleHealthHistory
-                    lastSyncText = "健康实测 \(nowStr) · 命中 \(history.matchedMetricsCount) 项"
+                    lastSyncText = "健康历史 \(nowStr) · 命中 \(history.matchedMetricsCount) 项"
                 }
                 appendLog(.rx, "Apple 健康历史回读成功：命中 \(history.matchedMetricsCount) 项真实记录")
                 if !silent {
@@ -946,45 +1309,103 @@ final class AppState: ObservableObject {
 
     private func applyHealthKitHistory(_ h: HealthKitHistoryBundle) {
         var snap = dailySnapshot
-        if healthDataSource != .watchBLELive {
-            if let steps = h.todaySteps { snap.todaySteps = steps }
-            if let kcal = h.todayActiveCalories { snap.activeCalories = kcal }
-            if let dist = h.todayDistanceKm { snap.distanceKm = dist }
-            if let hr = h.latestHeartRate { snap.currentHeartRate = hr }
+        _ = snap.rollOverDayIfNeeded()
+        var appliedAnyHK = false
+
+        // P0-1 & P0-4 修复：按每个字段独立的手表来源标记补缺（不依赖全局 flag 或 ==0，且绝不覆写手表真机 0 值！）
+        if !snap.hasRealSteps, let steps = h.todaySteps {
+            snap.todaySteps = steps
+            appliedAnyHK = true
         }
-        if !h.recentHeartRates.isEmpty && healthDataSource != .watchBLELive {
+        if !snap.hasWatchCalories, let kcal = h.todayActiveCalories {
+            snap.activeCalories = kcal
+            appliedAnyHK = true
+        }
+        if !snap.hasRealDistance, let dist = h.todayDistanceKm {
+            snap.distanceKm = dist
+            appliedAnyHK = true
+        }
+        if !snap.hasRealHeartRate, let hr = h.latestHeartRate {
+            snap.currentHeartRate = hr
+            appliedAnyHK = true
+        }
+        if !snap.hasRealHeartRate && !h.recentHeartRates.isEmpty {
             snap.heartRateHistory = h.recentHeartRates
+            appliedAnyHK = true
         }
-        if let rhr = h.latestRestingHR { snap.restingHeartRate = rhr }
+        if !snap.hasWatchRestingHR, let rhr = h.latestRestingHR {
+            snap.restingHeartRate = rhr
+            appliedAnyHK = true
+        }
         if let baseRHR = h.baseline28RestingHR { snap.baselineRestingHR = baseRHR }
-        if let spo2 = h.latestSpO2 { snap.latestSpO2 = spo2 }
-        if let minS = h.minSpO2 { snap.minSpO2 = minS }
-        if let maxS = h.maxSpO2 { snap.maxSpO2 = maxS }
-        if let hrv = h.latestHRVMs {
+        if !snap.hasRealSpO2, let spo2 = h.latestSpO2 {
+            snap.latestSpO2 = spo2
+            if let minS = h.minSpO2 { snap.minSpO2 = minS }
+            if let maxS = h.maxSpO2 { snap.maxSpO2 = maxS }
+            appliedAnyHK = true
+        }
+        if !snap.hasRealWatchHRV, let hrv = h.latestHRVMs {
             snap.stress.hrvSDNNMs = hrv
+            appliedAnyHK = true
             if let baseHRV = h.baseline28HRVMs, baseHRV > 1 {
                 snap.baselineHRVMs = baseHRV
                 snap.stress.hrvBaselineDeltaPercent = Int(((hrv - baseHRV) / baseHRV * 100.0).rounded())
+            }
+        } else if let baseHRV = h.baseline28HRVMs, baseHRV > 1 {
+            snap.baselineHRVMs = baseHRV
+            if snap.hasRealWatchHRV && snap.stress.hrvSDNNMs > 0 {
+                snap.stress.hrvBaselineDeltaPercent = Int(((snap.stress.hrvSDNNMs - baseHRV) / baseHRV * 100.0).rounded())
             }
         }
         if let vo2 = h.latestVO2Max {
             snap.vo2Max = vo2
             snap.maximalMET = (vo2 / 3.5 * 10.0).rounded() / 10.0
+            appliedAnyHK = true
         }
         if h.daily7ActiveLoads.count == 7 {
             snap.realDaily7Loads = h.daily7ActiveLoads
+            appliedAnyHK = true
         }
         if let c28 = h.chronic28ActiveLoad {
             snap.realChronic28Load = c28
+            appliedAnyHK = true
         }
         if let workout = h.latestWorkout {
             snap.latestWorkout = workout
+            snap.hasRealWorkout = true
+            appliedAnyHK = true
+        }
+        if appliedAnyHK {
+            snap.hasAnyHealthKitMetric = true
         }
         dailySnapshot = snap
 
+        // P0-04 修复：绝不用 Apple 健康睡眠无条件覆盖手表睡眠；仅在不与已有手表睡眠重叠时合并补充
         if let realNight = h.sleepNight {
-            sleepNights = [realNight]
+            let overlapsWatch = sleepNights.contains { existing in
+                (existing.source == .watchOriginal || existing.source == .watchRefined)
+                    && HealthSignalRefinementEngine.areSameSleepSession(
+                        bedA: existing.bedTime.timeIntervalSince1970,
+                        wakeA: existing.wakeTime.timeIntervalSince1970,
+                        bedB: realNight.bedTime.timeIntervalSince1970,
+                        wakeB: realNight.wakeTime.timeIntervalSince1970
+                    )
+            }
+            if !overlapsWatch {
+                var merged = sleepNights.filter { existing in
+                    !(existing.source == .appleHealth && HealthSignalRefinementEngine.areSameSleepSession(
+                        bedA: existing.bedTime.timeIntervalSince1970,
+                        wakeA: existing.wakeTime.timeIntervalSince1970,
+                        bedB: realNight.bedTime.timeIntervalSince1970,
+                        wakeB: realNight.wakeTime.timeIntervalSince1970
+                    ))
+                }
+                merged.append(realNight)
+                merged.sort { $0.wakeTime > $1.wakeTime }
+                sleepNights = merged
+            }
         }
+        persistHealthCache()
     }
 
     func testHealthKitAuthorizationOnly() {
@@ -1013,7 +1434,7 @@ final class AppState: ObservableObject {
                 let summary = try await healthKit.saveFullDailyBundle(
                     night: activeSleepNight,
                     snapshot: dailySnapshot,
-                    isLiveWatchData: hasLiveWatchHealthData
+                    isLiveWatchData: hasRealWatchHealthData
                 )
                 appendLog(.rx, "HealthKit 全量提交成功: \(summary)")
                 showToast(summary, icon: "heart.fill")
@@ -1033,12 +1454,13 @@ final class AppState: ObservableObject {
     func exportHealthPayloadToClipboard() {
         let night = activeSleepNight
         let payload: [String: Any] = [
-            "sleepScore": night.score,
-            "totalSleepMinutes": night.totalAsleepMinutes,
-            "deepMinutes": night.minutes(for: .deep),
-            "coreMinutes": night.minutes(for: .core),
-            "remMinutes": night.minutes(for: .rem),
-            "awakeMinutes": night.minutes(for: .awake),
+            "hasSleepData": night != nil,
+            "sleepScore": night?.score ?? 0,
+            "totalSleepMinutes": night?.totalAsleepMinutes ?? 0,
+            "deepMinutes": night?.minutes(for: .deep) ?? 0,
+            "coreMinutes": night?.minutes(for: .core) ?? 0,
+            "remMinutes": night?.minutes(for: .rem) ?? 0,
+            "awakeMinutes": night?.minutes(for: .awake) ?? 0,
             "heartRateBPM": dailySnapshot.currentHeartRate,
             "restingHR": dailySnapshot.restingHeartRate,
             "spo2Percent": dailySnapshot.latestSpO2,
@@ -1078,12 +1500,19 @@ final class AppState: ObservableObject {
             }
             return
         }
+        guard ble.isActivityChannelReady else {
+            if !silentIfDisconnected {
+                showToast("手表 0053 原始健康通道尚未就绪，请稍候 1–2 秒重试", icon: "exclamationmark.triangle.fill")
+            }
+            return
+        }
         guard !activityTransfer.phase.isRunning else {
             if !silentIfDisconnected {
                 showToast("原始健康文件正在拉取中…", icon: "arrow.down.circle")
             }
             return
         }
+        sleepSyncStatus = .syncing(detail: "正在通过 0053 通道拉取原始健康与睡眠文件…")
         activityTransfer.startSync(
             archive: rawArchive,
             deviceModel: ble.hardwareInfo.modelCode ?? "midr.watch.k65",
@@ -1096,101 +1525,209 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 对本地已归档的原始二进制文件在后台线程完成磁盘读取、SHA/CRC 校验、容错解析与精算（主线程零磁盘 I/O，取消可直达后台循环）
+    /// 触发后台精算（非阻塞便捷入口，内部复用可等待的单调代际管线）
     func reprocessRawHealthArchive(announceToast: Bool = false) {
+        Task { @MainActor in
+            await reprocessRawHealthArchiveAsync(announceToast: announceToast, transferReport: nil)
+        }
+    }
+
+    /// 可等待的后台原始健康档案校验与精算管线（单调 `reprocessGeneration` 杜绝旧任务回写覆写新数据）
+    func reprocessRawHealthArchiveAsync(
+        announceToast: Bool = false,
+        transferReport: XiaomiActivityTransferCoordinator.SyncReport? = nil,
+        transferWasAborted: Bool = false
+    ) async {
         guard !rawArchive.entries.isEmpty else {
+            if transferWasAborted {
+                sleepSyncStatus = .failed(reason: "手表 0053 同步被中断或断开")
+            } else if let tr = transferReport {
+                if tr.isPartialFailure {
+                    sleepSyncStatus = .failed(reason: "手表 0053 文件同步异常（列表失败 \(tr.listFailures) / 未取得 \(tr.skippedOrFailedFiles.count) / 落盘失败 \(tr.storageFailures)）")
+                } else {
+                    sleepSyncStatus = .noSleepFilesOnWatch(
+                        hint: "本次从手表发现 \(tr.discoveredCount) 份文件，其中暂无可归档的睡眠记录。若刚使用小米运动健康同步过，手表可能已清空已读睡眠缓存。"
+                    )
+                }
+            }
             if announceToast {
                 showToast("当前尚无已归档的原始健康文件", icon: "tray")
             }
             return
         }
 
-        // R7 + R10 修复：主线程仅取纯内存候选描述符（零读盘），在后台先做实体 SHA/CRC 校验再选出最新完好副本并回写损坏诊断
+        reprocessGeneration &+= 1
+        let expectedGen = reprocessGeneration
         let descriptors = rawArchive.makeProcessingDescriptors()
         let mappingSnapshot = stageMapping
+
         archiveReprocessTask?.cancel()
-        archiveReprocessTask = Task.detached(priority: .userInitiated) { [weak self] in
+        let worker = Task.detached(priority: .userInitiated) { () -> (HealthSignalRefinementEngine.ArchiveProcessingOutput, [String: RawHealthArchive.ParseDiagnostic])? in
             let now = Date()
             let batch = RawHealthArchive.loadVerifiedProcessingItems(from: descriptors, now: now)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return nil }
             let output = HealthSignalRefinementEngine.processArchiveSnapshot(
                 batch.items,
                 stageMapping: mappingSnapshot,
                 now: now
             )
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return nil }
             var mergedDiagnostics = batch.integrityFailureDiagnostics
             for (k, v) in output.diagnosticUpdates {
                 mergedDiagnostics[k] = v
             }
-            await MainActor.run {
-                guard let self else { return }
-                self.rawArchive.batchUpdateParseDiagnostics(mergedDiagnostics)
-                self.applyRefinedArchiveOutput(output, announceToast: announceToast)
-            }
+            return (output, mergedDiagnostics)
         }
+        archiveReprocessTask = worker
+
+        guard let (output, mergedDiagnostics) = await worker.value else { return }
+        guard expectedGen == self.reprocessGeneration else { return }
+
+        rawArchive.batchUpdateParseDiagnostics(mergedDiagnostics)
+        applyRefinedArchiveOutput(
+            output,
+            transferReport: transferReport,
+            transferWasAborted: transferWasAborted,
+            announceToast: announceToast
+        )
+    }
+
+    private static func mergeTimedHeartRateHistory(
+        existing: [TimedHeartRatePoint],
+        incoming: [TimedHeartRatePoint],
+        maxCount: Int = 16
+    ) -> [TimedHeartRatePoint] {
+        var bySecond: [Int: TimedHeartRatePoint] = [:]
+        for p in existing {
+            bySecond[Int(p.timestamp.timeIntervalSince1970)] = p
+        }
+        for p in incoming {
+            bySecond[Int(p.timestamp.timeIntervalSince1970)] = p
+        }
+        let sorted = bySecond.values.sorted { $0.timestamp < $1.timestamp }
+        return Array(sorted.suffix(maxCount))
     }
 
     private func applyRefinedArchiveOutput(
         _ output: HealthSignalRefinementEngine.ArchiveProcessingOutput,
+        transferReport: XiaomiActivityTransferCoordinator.SyncReport? = nil,
+        transferWasAborted: Bool = false,
         announceToast: Bool
     ) {
+        let now = Date()
+        let todayKey = DailyHealthSnapshot.makeDayKey(now)
         let report = output.report
-        let refinedNight = output.sleepNight
+        let watchNights = output.sleepNights
         let patch = output.dailyPatch
         refinedWatchReport = report
 
-        let wasDemoPreview = (healthDataSource == .demoPreview)
         var snap = dailySnapshot
-        // R6 修复：从演示预览切换到真机数据（含仅有睡眠夜报的情况）时，完整清除全部演示标量与数组，杜绝虚构心率/血氧/压力/HRV 残留！
-        if wasDemoPreview && (patch.hasAnyRealMetric || refinedNight != nil) {
-            snap.todaySteps = 0
-            snap.activeCalories = 0
-            snap.distanceKm = 0
-            snap.standHours = 0
-            snap.currentHeartRate = 0
-            snap.restingHeartRate = 0
-            snap.heartRateHistory = []
-            snap.latestSpO2 = 0
-            snap.minSpO2 = 0
-            snap.maxSpO2 = 0
-            snap.spo2History = []
-            snap.stress.averageStress = 0
-            snap.stress.gradeText = "--"
-            snap.stress.allDayBuckets = []
-            snap.stress.hrvSDNNMs = 0
-            snap.stress.hrvBaselineDeltaPercent = 0
-            snap.hasRealWatchHRV = false
-            snap.isHRVHealthKitEligible = false
-            snap.hrvHealthKitSDNNMs = nil
-            snap.watchHRVRMSSDMs = nil
-            snap.hrvMeasurementStart = nil
-            snap.hrvMeasurementEnd = nil
-            snap.hrvSourceFileIDHex = nil
+        _ = snap.rollOverDayIfNeeded(now: now)
+
+        // P0-2 修复：若后台计算跨过午夜，丢弃昨日累计日补丁并自动以新自然日重算，绝不把昨日步数/热量写入今日！
+        let patchMatchesToday = patch.dayKey.isEmpty || patch.dayKey == todayKey
+        var appliedWatchDailyMetric = false
+
+        if patchMatchesToday {
+            // 1) 各累计指标按独立时间戳比对防旧档倒灌（P1-10 修复）
+            if let steps = patch.todaySteps {
+                let patchTS = patch.stepsMeasuredAt ?? .distantPast
+                let existingTS = snap.stepsMeasuredAt ?? .distantPast
+                if !snap.hasRealSteps || patchTS >= existingTS {
+                    snap.todaySteps = steps
+                    snap.stepsMeasuredAt = patch.stepsMeasuredAt ?? now
+                    snap.hasRealSteps = true
+                    appliedWatchDailyMetric = true
+                }
+            }
+            if let distM = patch.distanceMeters {
+                let patchTS = patch.distanceMeasuredAt ?? .distantPast
+                let existingTS = snap.distanceMeasuredAt ?? .distantPast
+                if !snap.hasRealDistance || patchTS >= existingTS {
+                    snap.distanceKm = (Double(distM) / 1000.0 * 10.0).rounded() / 10.0
+                    snap.distanceMeasuredAt = patch.distanceMeasuredAt ?? now
+                    snap.hasRealDistance = true
+                    appliedWatchDailyMetric = true
+                }
+            } else if !snap.hasRealDistance && snap.hasRealSteps {
+                snap.distanceKm = (Double(snap.todaySteps) * 0.00072 * 10.0).rounded() / 10.0
+            }
+            if let kcal = patch.activeCalories {
+                let patchTS = patch.caloriesMeasuredAt ?? .distantPast
+                let existingTS = snap.caloriesMeasuredAt ?? .distantPast
+                if !snap.hasWatchCalories || patchTS >= existingTS {
+                    snap.activeCalories = kcal
+                    snap.caloriesMeasuredAt = patch.caloriesMeasuredAt ?? now
+                    snap.hasWatchCalories = true
+                    appliedWatchDailyMetric = true
+                }
+            }
+            if let stand = patch.standHours {
+                let patchTS = patch.standHoursMeasuredAt ?? .distantPast
+                let existingTS = snap.standHoursMeasuredAt ?? .distantPast
+                if !snap.hasWatchStandHours || patchTS >= existingTS {
+                    snap.standHours = stand
+                    snap.standHoursMeasuredAt = patch.standHoursMeasuredAt ?? now
+                    snap.hasWatchStandHours = true
+                    appliedWatchDailyMetric = true
+                }
+            }
+            if let restHR = patch.restingHeartRate {
+                snap.restingHeartRate = restHR
+                snap.hasWatchRestingHR = true
+                appliedWatchDailyMetric = true
+            }
+
+            // 2) 当前心率与心率历史均按时间戳合并去重，绝不让旧归档分钟心率抹掉最新 BLE 实时心率历史！
+            if let curHR = patch.currentHeartRate {
+                let patchTS = patch.currentHeartRateMeasuredAt ?? .distantPast
+                let existingTS = snap.currentHeartRateMeasuredAt ?? .distantPast
+                if !snap.hasRealHeartRate || patchTS >= existingTS {
+                    snap.currentHeartRate = curHR
+                    snap.currentHeartRateMeasuredAt = patch.currentHeartRateMeasuredAt ?? now
+                    snap.hasRealHeartRate = true
+                    appliedWatchDailyMetric = true
+                }
+            }
+            if let timedHR = patch.timedHeartRatePoints, !timedHR.isEmpty {
+                snap.timedHeartRateHistory = Self.mergeTimedHeartRateHistory(
+                    existing: snap.timedHeartRateHistory,
+                    incoming: timedHR
+                )
+                snap.heartRateHistory = snap.timedHeartRateHistory.map(\.bpm)
+            }
+
+            // 3) 血氧（P1-15 修复）：按最新测量时间戳更新
+            if let spo2 = patch.latestSpO2 {
+                let patchTS = patch.latestSpO2MeasuredAt ?? .distantPast
+                let existingTS = snap.latestSpO2MeasuredAt ?? .distantPast
+                if !snap.hasRealSpO2 || patchTS >= existingTS {
+                    snap.latestSpO2 = spo2
+                    snap.latestSpO2MeasuredAt = patch.latestSpO2MeasuredAt ?? now
+                    snap.hasRealSpO2 = true
+                    appliedWatchDailyMetric = true
+                    if let minS = patch.minSpO2 { snap.minSpO2 = minS }
+                    if let maxS = patch.maxSpO2 { snap.maxSpO2 = maxS }
+                    if let spo2Hist = patch.spo2History, !spo2Hist.isEmpty { snap.spo2History = spo2Hist }
+                }
+            }
+
+            // 4) 压力
+            if let avgStress = patch.averageStress {
+                snap.stress.averageStress = avgStress
+                snap.stress.gradeText = avgStress < 35 ? "轻松" : (avgStress < 55 ? "适中" : "偏高")
+                snap.hasRealStress = true
+                appliedWatchDailyMetric = true
+            }
+            if let buckets = patch.stressBuckets, !buckets.isEmpty {
+                snap.stress.allDayBuckets = buckets
+            }
+        } else {
+            appendLog(.info, "[精算引擎] 检测到后台计算跨午夜 (patch=\(patch.dayKey) != today=\(todayKey))，已跳过昨日累计补丁并触发新自然日重算")
+            reprocessRawHealthArchive(announceToast: false)
         }
 
-        if let steps = patch.todaySteps {
-            snap.todaySteps = wasDemoPreview ? steps : max(snap.todaySteps, steps)
-            snap.distanceKm = (Double(snap.todaySteps) * 0.00072 * 10.0).rounded() / 10.0
-        }
-        if let kcal = patch.activeCalories { snap.activeCalories = kcal }
-        if let stand = patch.standHours { snap.standHours = stand }
-        if let restHR = patch.restingHeartRate { snap.restingHeartRate = restHR }
-        if let curHR = patch.currentHeartRate { snap.currentHeartRate = curHR }
-        if let hrHist = patch.heartRateHistory, !hrHist.isEmpty { snap.heartRateHistory = hrHist }
-        if let spo2 = patch.latestSpO2 { snap.latestSpO2 = spo2 }
-        if let minS = patch.minSpO2 { snap.minSpO2 = minS }
-        if let maxS = patch.maxSpO2 { snap.maxSpO2 = maxS }
-        if let spo2Hist = patch.spo2History, !spo2Hist.isEmpty { snap.spo2History = spo2Hist }
-        if let avgStress = patch.averageStress {
-            snap.stress.averageStress = avgStress
-            snap.stress.gradeText = avgStress < 35 ? "轻松" : (avgStress < 55 ? "适中" : "偏高")
-        }
-        if let buckets = patch.stressBuckets, !buckets.isEmpty {
-            snap.stress.allDayBuckets = buckets
-        }
-
-        // R1 & R6 修复：同步或彻底清除 HRV 展示值与单窗 HealthKit 写入资格，杜绝旧 SDNN 数值残留
+        // 5) HRV（实测 Type 1 RR 间期，单合格窗同源 HealthKit 写入资格）
         if patch.hrvIsFromRealRR, let sdnn = patch.hrvSDNNMs {
             snap.stress.hrvSDNNMs = sdnn
             snap.hasRealWatchHRV = true
@@ -1200,11 +1737,12 @@ final class AppState: ObservableObject {
             snap.hrvMeasurementStart = patch.hrvWindowStart
             snap.hrvMeasurementEnd = patch.hrvWindowEnd
             snap.hrvSourceFileIDHex = patch.hrvSourceFileIDHex
+            appliedWatchDailyMetric = true
             if let base = snap.baselineHRVMs, base > 0 {
                 snap.stress.hrvBaselineDeltaPercent = Int(((sdnn - base) / base * 100.0).rounded())
             }
         } else {
-            if healthDataSource == .watchBLELive || wasDemoPreview {
+            if snap.hasRealWatchHRV {
                 snap.stress.hrvSDNNMs = 0
                 snap.stress.hrvBaselineDeltaPercent = 0
             }
@@ -1216,23 +1754,88 @@ final class AppState: ObservableObject {
             snap.hrvMeasurementEnd = nil
             snap.hrvSourceFileIDHex = nil
         }
+
+        if appliedWatchDailyMetric {
+            snap.lastWatchMetricSyncAt = now
+        }
         dailySnapshot = snap
 
-        if let refinedNight {
-            if let first = sleepNights.first, first.title.contains("K65 原始精算") {
-                sleepNights[0] = refinedNight
+        // 6) R2-09 修复：按会话标识/重叠无损合并，保留未被本次重建替代的历史手表记录与非重叠 Apple 健康记录，绝不全量抹除已有手表历史！
+        if !watchNights.isEmpty {
+            let previousSelectedKey = sleepNights.first(where: { $0.id == selectedSleepNightID })?.stableSessionKey
+            let preservedExisting = sleepNights.filter { existing in
+                guard existing.source != .demoPreview else { return false }
+                return !watchNights.contains { w in
+                    (!existing.stableSessionKey.isEmpty && existing.stableSessionKey == w.stableSessionKey)
+                        || HealthSignalRefinementEngine.areSameSleepSession(
+                            bedA: existing.bedTime.timeIntervalSince1970,
+                            wakeA: existing.wakeTime.timeIntervalSince1970,
+                            bedB: w.bedTime.timeIntervalSince1970,
+                            wakeB: w.wakeTime.timeIntervalSince1970
+                        )
+                }
+            }
+            var combined = watchNights + preservedExisting
+            combined.sort { lhs, rhs in
+                if lhs.wakeTime != rhs.wakeTime { return lhs.wakeTime > rhs.wakeTime }
+                return lhs.bedTime > rhs.bedTime
+            }
+            sleepNights = combined
+            if let prevKey = previousSelectedKey,
+               let match = combined.first(where: { $0.stableSessionKey == prevKey }) {
+                selectedSleepNightID = match.id
             } else {
-                sleepNights.insert(refinedNight, at: 0)
+                selectedSleepNightID = nil
             }
         }
 
-        if patch.hasAnyRealMetric || refinedNight != nil {
-            healthDataSource = .watchBLELive
-            let nowStr = Self.shortTimeFormatter.string(from: Date())
+        // 7) R2-08 修复：严格分离最近一次传输结果与归档解析状态，跨午夜离线重算绝不抹除已记录的传输失败！
+        if transferWasAborted {
+            lastTransferFailureReason = "本次 0053 文件同步被中断或断开"
+            sleepSyncStatus = .failed(reason: "本次 0053 文件同步被中断或断开（当前仍保留此前已归档数据）")
+        } else if let tr = transferReport {
+            if tr.isPartialFailure {
+                let reason = "0053 拉取部分失败（未取得 \(tr.skippedOrFailedFiles.count) / 列表失败 \(tr.listFailures) / 落盘失败 \(tr.storageFailures)）"
+                lastTransferFailureReason = reason
+                sleepSyncStatus = .failed(reason: reason)
+            } else {
+                if ble.connectionPhase.isEncryptedReady {
+                    lastTransferFailureReason = nil
+                }
+                if !watchNights.isEmpty {
+                    let latestLabel = activeSleepNight?.formattedDuration ?? watchNights[0].formattedDuration
+                    sleepSyncStatus = .synced(nightCount: sleepNights.count, latestLabel: latestLabel)
+                } else if !report.unsupportedSleepVersions.isEmpty {
+                    sleepSyncStatus = .unsupportedFormat(versions: report.unsupportedSleepVersions)
+                } else if report.parsedFileCount > 0 || report.partialFileCount > 0 {
+                    sleepSyncStatus = .noSleepFilesOnWatch(
+                        hint: "已解析 \(report.parsedFileCount + report.partialFileCount) 份手表文件，但未包含睡眠记录。提示：若「小米运动健康」刚同步过，手表可能已清空已上传睡眠缓存。"
+                    )
+                }
+            }
+        } else {
+            // 纯离线重算（无本次 transferReport）：保留现有 lastTransferFailureReason，仅刷新归档层状态
+            if !watchNights.isEmpty {
+                let latestLabel = activeSleepNight?.formattedDuration ?? watchNights[0].formattedDuration
+                sleepSyncStatus = .synced(nightCount: sleepNights.count, latestLabel: latestLabel)
+            } else if !report.unsupportedSleepVersions.isEmpty {
+                sleepSyncStatus = .unsupportedFormat(versions: report.unsupportedSleepVersions)
+            } else if report.parsedFileCount > 0 || report.partialFileCount > 0 {
+                sleepSyncStatus = .noSleepFilesOnWatch(
+                    hint: "已解析 \(report.parsedFileCount + report.partialFileCount) 份手表文件，但未包含睡眠记录。提示：若「小米运动健康」刚同步过，手表可能已清空已上传睡眠缓存。"
+                )
+            }
+        }
+
+        if appliedWatchDailyMetric || !watchNights.isEmpty {
+            healthDataSource = ble.connectionPhase.isEncryptedReady ? .watchBLELive : .watchCached
+            let nowStr = Self.shortTimeFormatter.string(from: now)
             lastSyncText = "原始精算 \(nowStr) · \(report.badgeSummary)"
         }
 
-        appendLog(.info, "[精算引擎] 完整 \(report.parsedFileCount) / 部分 \(report.partialFileCount) / 未支持 \(report.unsupportedFileCount) / 异常 \(report.corruptedFileCount) · \(report.badgeSummary)")
+        persistHealthCache()
+
+        appendLog(.info, "[精算引擎] 完整 \(report.parsedFileCount) / 部分 \(report.partialFileCount) / 未支持 \(report.unsupportedFileCount) / 异常 \(report.corruptedFileCount) · 睡眠 \(watchNights.count) 段 · \(report.badgeSummary)")
         if announceToast {
             showToast("原始健康精算完成：\(report.badgeSummary)", icon: "waveform.path.ecg")
         }
@@ -1301,7 +1904,115 @@ final class AppState: ObservableObject {
         showToast("已复制完整协议与解密日志到剪贴板", icon: "doc.on.clipboard.fill")
     }
 
-    // MARK: - Local Persistence
+    // MARK: - Local Persistence (Atomic Health Cache + Preferences)
+
+    private struct PersistedHealthCache: Codable {
+        let version: Int
+        let savedAt: Date
+        let healthDataSource: HealthDataSource
+        let dailySnapshot: DailyHealthSnapshot
+        let sleepNights: [SleepNightSummary]
+        let lastSyncText: String
+    }
+
+    private static var healthCacheFileURL: URL {
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
+        let dir = base.appendingPathComponent("GlacierWatch", isDirectory: true)
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir.appendingPathComponent("health_cache_v1.json")
+    }
+
+    private func loadPersistedHealthCache() {
+        let url = Self.healthCacheFileURL
+        guard let data = try? Data(contentsOf: url),
+              let cache = try? JSONDecoder().decode(PersistedHealthCache.self, from: data),
+              cache.version == 1 else {
+            return
+        }
+
+        var loadedSnap = cache.dailySnapshot
+        let rolledOver = loadedSnap.rollOverDayIfNeeded(now: Date())
+        let realNights = cache.sleepNights.filter { $0.source != .demoPreview }
+
+        dailySnapshot = loadedSnap
+        sleepNights = realNights
+
+        // P0-1 修复：严格基于手表字段来源（hasAnyRealWatchMetric / hasWatchSleep）判断 .watchCached，绝不把纯 HealthKit 历史误标成手表缓存！
+        let hasWatchSleep = realNights.contains { $0.source == .watchOriginal || $0.source == .watchRefined }
+        let hasAnyWatchSource = loadedSnap.hasAnyRealWatchMetric || hasWatchSleep
+        let hasAnyHKSource = loadedSnap.hasAnyHealthKitMetric
+            || realNights.contains { $0.source == .appleHealth }
+            || cache.healthDataSource == .appleHealthHistory
+
+        if hasAnyWatchSource {
+            healthDataSource = .watchCached
+            lastSyncText = rolledOver ? "新的一天已清零 · 等待同步手表" : cache.lastSyncText
+        } else if hasAnyHKSource {
+            healthDataSource = .appleHealthHistory
+            lastSyncText = rolledOver ? "新的一天已清零 · 已保留健康历史" : cache.lastSyncText
+        } else {
+            healthDataSource = .emptyWaitingSync
+        }
+
+        if let latest = activeSleepNight {
+            sleepSyncStatus = .synced(nightCount: realNights.count, latestLabel: latest.formattedDuration)
+        }
+    }
+
+    /// P2-13 修复：在专用串行后台队列合并落盘不可变快照，不阻塞主线程，且显式记录写入错误（绝不旧写覆盖新写）
+    private func persistHealthCache() {
+        let realNights = sleepNights.filter { $0.source != .demoPreview }
+        let snapshot = PersistedHealthCache(
+            version: 1,
+            savedAt: Date(),
+            healthDataSource: healthDataSource,
+            dailySnapshot: dailySnapshot,
+            sleepNights: realNights,
+            lastSyncText: lastSyncText
+        )
+        pendingCacheSnapshot = snapshot
+        guard !cacheFlushScheduled else { return }
+        cacheFlushScheduled = true
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.flushPendingHealthCacheNow()
+        }
+    }
+
+    private func flushPendingHealthCacheNow() {
+        cacheFlushScheduled = false
+        guard let latest = pendingCacheSnapshot else { return }
+        pendingCacheSnapshot = nil
+        var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+        let endBgTaskOnMain: () -> Void = {
+            if bgTaskID != .invalid {
+                let id = bgTaskID
+                bgTaskID = .invalid
+                UIApplication.shared.endBackgroundTask(id)
+            }
+        }
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "GlacierWatch.HealthCacheFlush") {
+            DispatchQueue.main.async { endBgTaskOnMain() }
+        }
+        cacheWriteQueue.async { [weak self] in
+            defer {
+                DispatchQueue.main.async { endBgTaskOnMain() }
+            }
+            do {
+                let targetURL = Self.healthCacheFileURL
+                let data = try JSONEncoder().encode(latest)
+                try data.write(to: targetURL, options: .atomic)
+            } catch {
+                Task { @MainActor [weak self] in
+                    self?.appendLog(.warn, "[本地缓存] 健康快照落盘失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
 
     private func loadPersistedState() {
         let ud = UserDefaults.standard
@@ -1314,6 +2025,7 @@ final class AppState: ObservableObject {
             let mode = ud.integer(forKey: DefaultsKey.appearance)
             forceDarkMode = mode == 0 ? nil : (mode == 2)
         }
+        loadPersistedHealthCache()
     }
 
     private func persistWatchFace() { UserDefaults.standard.set(selectedWatchFace.rawValue, forKey: DefaultsKey.watchFace) }

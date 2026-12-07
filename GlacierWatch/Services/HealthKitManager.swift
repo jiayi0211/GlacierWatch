@@ -119,13 +119,11 @@ final class HealthKitManager: ObservableObject {
                 metadata: meta
             ))
         }
-        // R5 修复：未分期睡眠按多段区间逐一写入 asleepUnspecified（保留中间清醒间隔，绝不捏造浅睡分期）
+        // P0-3 修复：仅写入真实分期或明确来自入睡/醒来事件的 `unstagedIntervals`，绝不从仅有总时长的汇总记录捏造整段 [bedTime, wakeTime] 区间！
         if samples.isEmpty {
             let intervals: [UnstagedSleepInterval]
             if let customIntervals = night.unstagedIntervals, !customIntervals.isEmpty {
                 intervals = customIntervals
-            } else if (night.unstagedAsleepMinutes ?? 0) > 0, night.wakeTime > night.bedTime {
-                intervals = [UnstagedSleepInterval(start: night.bedTime, end: night.wakeTime)]
             } else {
                 intervals = []
             }
@@ -219,61 +217,128 @@ final class HealthKitManager: ObservableObject {
         }
     }
 
-    /// 一键写入全量体能数据（严格按天去重覆盖更新 + 自动清理重复体能记录，绝不重复导入！）
-    func saveFullDailyBundle(night: SleepNightSummary, snapshot: DailyHealthSnapshot, isLiveWatchData: Bool = false) async throws -> String {
+    /// 一键写入全量体能数据（严格按天去重覆盖更新 + 自动清理重复体能记录，绝不写入零值或空睡眠！）
+    func saveFullDailyBundle(night: SleepNightSummary?, snapshot: DailyHealthSnapshot, isLiveWatchData: Bool = false) async throws -> String {
         try await ensureAuthorized()
         let cleaned = await cleanupDuplicateGlacierWorkouts()
-        let sleepCount = try await saveSleepNight(night)
+        let sleepCount: Int
+        if let night,
+           night.source != .appleHealth,
+           night.source != .demoPreview,
+           night.hasSleepEvidence,
+           (!night.segments.isEmpty || !(night.unstagedIntervals ?? []).isEmpty) {
+            sleepCount = try await saveSleepNight(night)
+        } else {
+            sleepCount = 0
+        }
 
         var quantitySamples: [HKQuantitySample] = []
         let now = Date()
-        let tenMinAgo = Calendar.current.date(byAdding: .minute, value: -10, to: now) ?? now
-        let dayStart = Calendar.current.startOfDay(for: now)
-        let dayKey = Int(dayStart.timeIntervalSince1970)
+        // R2-02 修复：严格按传入快照自身的 `snapshot.dayKey` 解析所属自然日窗口；无效 dayKey 拒绝写日级累计指标（绝不回退今日）！
+        let snapDayRange = DailyHealthSnapshot.dateRange(forDayKey: snapshot.dayKey)
         let syncVer = Int(now.timeIntervalSince1970)
         let bpmUnit = HKUnit.count().unitDivided(by: .minute())
 
-        if let hrType = HKObjectType.quantityType(forIdentifier: .heartRate) {
-            let sid = "glacierwatch.hr.\(dayKey).latest"
+        if snapshot.hasRealHeartRate, snapshot.currentHeartRate > 25, snapshot.currentHeartRate < 240,
+           let hrType = HKObjectType.quantityType(forIdentifier: .heartRate) {
+            let measuredEnd = snapshot.currentHeartRateMeasuredAt ?? snapDayRange.map { min(now, $0.end) } ?? now
+            let measuredStart = measuredEnd.addingTimeInterval(-60)
+            let sid = "glacierwatch.hr.\(Int(Calendar.current.startOfDay(for: measuredEnd).timeIntervalSince1970)).latest"
             quantitySamples.append(HKQuantitySample(
                 type: hrType,
                 quantity: HKQuantity(unit: bpmUnit, doubleValue: Double(snapshot.currentHeartRate)),
-                start: tenMinAgo,
-                end: now,
+                start: measuredStart,
+                end: measuredEnd,
                 metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
             ))
         }
 
-        if let restType = HKObjectType.quantityType(forIdentifier: .restingHeartRate) {
-            let sid = "glacierwatch.resthr.\(dayKey)"
-            quantitySamples.append(HKQuantitySample(
-                type: restType,
-                quantity: HKQuantity(unit: bpmUnit, doubleValue: Double(snapshot.restingHeartRate)),
-                start: dayStart,
-                end: now,
-                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
-            ))
+        if let dayRange = snapDayRange {
+            let dayStart = dayRange.start
+            let effectiveDayEnd = max(dayStart.addingTimeInterval(1), min(now, dayRange.end))
+            let tenMinAgo = max(dayStart, effectiveDayEnd.addingTimeInterval(-600))
+            let dayKey = Int(dayStart.timeIntervalSince1970)
+
+            if snapshot.hasWatchRestingHR, snapshot.restingHeartRate >= 30 && snapshot.restingHeartRate <= 140,
+               let restType = HKObjectType.quantityType(forIdentifier: .restingHeartRate) {
+                let sid = "glacierwatch.resthr.\(dayKey)"
+                quantitySamples.append(HKQuantitySample(
+                    type: restType,
+                    quantity: HKQuantity(unit: bpmUnit, doubleValue: Double(snapshot.restingHeartRate)),
+                    start: dayStart,
+                    end: effectiveDayEnd,
+                    metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
+                ))
+            }
+
+            // R2-01 修复：仅当 VO₂ 确实来自手表（hasWatchVO2Max == true）时才写入，绝不把 Apple 健康回读的 VO₂ 反向写回 HealthKit！
+            if snapshot.hasWatchVO2Max, snapshot.vo2Max >= 15 && snapshot.vo2Max <= 90,
+               let vo2Type = HKObjectType.quantityType(forIdentifier: .vo2Max) {
+                let vo2Unit = HKUnit.literUnit(with: .milli)
+                    .unitDivided(by: HKUnit.gramUnit(with: .kilo).unitMultiplied(by: .minute()))
+                let sid = "glacierwatch.vo2.\(dayKey)"
+                quantitySamples.append(HKQuantitySample(
+                    type: vo2Type,
+                    quantity: HKQuantity(unit: vo2Unit, doubleValue: snapshot.vo2Max),
+                    start: tenMinAgo,
+                    end: effectiveDayEnd,
+                    metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
+                ))
+            }
+
+            // 仅在有真实手表步数/热量时按快照所属日覆盖写入，避免跨午夜错归今日或把 Apple 健康回读数据反向重复写入
+            if isLiveWatchData && snapshot.hasRealSteps && snapshot.todaySteps > 0, let stepType = HKObjectType.quantityType(forIdentifier: .stepCount) {
+                let stepEnd = min(effectiveDayEnd, max(dayStart.addingTimeInterval(1), snapshot.stepsMeasuredAt ?? effectiveDayEnd))
+                let sid = "glacierwatch.steps.\(dayKey)"
+                quantitySamples.append(HKQuantitySample(
+                    type: stepType,
+                    quantity: HKQuantity(unit: .count(), doubleValue: Double(snapshot.todaySteps)),
+                    start: dayStart,
+                    end: stepEnd,
+                    metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
+                ))
+            }
+
+            if isLiveWatchData && snapshot.hasWatchCalories && snapshot.activeCalories > 0, let energyType = HKObjectType.quantityType(forIdentifier: .activeEnergyBurned) {
+                let calEnd = min(effectiveDayEnd, max(dayStart.addingTimeInterval(1), snapshot.caloriesMeasuredAt ?? effectiveDayEnd))
+                let sid = "glacierwatch.kcal.\(dayKey)"
+                quantitySamples.append(HKQuantitySample(
+                    type: energyType,
+                    quantity: HKQuantity(unit: .kilocalorie(), doubleValue: Double(snapshot.activeCalories)),
+                    start: dayStart,
+                    end: calEnd,
+                    metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
+                ))
+            }
         }
 
-        if let respType = HKObjectType.quantityType(forIdentifier: .respiratoryRate) {
-            let sid = "glacierwatch.resp.\(dayKey)"
+        // R2-01 修复：呼吸频率写入分支独立校验 `night.source` 为手表来源，绝不把 Apple 健康回读呼吸率写回
+        if let night,
+           (night.source == .watchOriginal || night.source == .watchRefined),
+           let avgResp = night.averageRespRateOptional, avgResp >= 6, avgResp <= 45,
+           let respType = HKObjectType.quantityType(forIdentifier: .respiratoryRate) {
+            let respDayKey = Int(Calendar.current.startOfDay(for: night.wakeTime).timeIntervalSince1970)
+            let sid = "glacierwatch.resp.\(respDayKey)"
             quantitySamples.append(HKQuantitySample(
                 type: respType,
-                quantity: HKQuantity(unit: bpmUnit, doubleValue: night.averageRespRate),
+                quantity: HKQuantity(unit: bpmUnit, doubleValue: avgResp),
                 start: night.bedTime,
                 end: night.wakeTime,
                 metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
             ))
         }
 
-        if let spo2Type = HKObjectType.quantityType(forIdentifier: .oxygenSaturation) {
+        if snapshot.hasRealSpO2, snapshot.latestSpO2 >= 50 && snapshot.latestSpO2 <= 100,
+           let spo2Type = HKObjectType.quantityType(forIdentifier: .oxygenSaturation) {
             let fraction = min(1.0, max(0.0, Double(snapshot.latestSpO2) / 100.0))
-            let sid = "glacierwatch.spo2.\(dayKey).latest"
+            let measuredEnd = snapshot.latestSpO2MeasuredAt ?? snapDayRange.map { min(now, $0.end) } ?? now
+            let measuredStart = measuredEnd.addingTimeInterval(-60)
+            let sid = "glacierwatch.spo2.\(Int(Calendar.current.startOfDay(for: measuredEnd).timeIntervalSince1970)).latest"
             quantitySamples.append(HKQuantitySample(
                 type: spo2Type,
                 quantity: HKQuantity(unit: .percent(), doubleValue: fraction),
-                start: tenMinAgo,
-                end: now,
+                start: measuredStart,
+                end: measuredEnd,
                 metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
             ))
         }
@@ -287,48 +352,13 @@ final class HealthKitManager: ObservableObject {
            hrvEnd > hrvStart,
            let hrvType = HKObjectType.quantityType(forIdentifier: .heartRateVariabilitySDNN) {
             let winKey = Int(hrvStart.timeIntervalSince1970 / 60)
-            let sid = "glacierwatch.hrv.\(snapshot.hrvSourceFileIDHex ?? "\(dayKey)").\(winKey)"
+            let fallbackDayKey = Int(Calendar.current.startOfDay(for: hrvStart).timeIntervalSince1970)
+            let sid = "glacierwatch.hrv.\(snapshot.hrvSourceFileIDHex ?? "\(fallbackDayKey)").\(winKey)"
             quantitySamples.append(HKQuantitySample(
                 type: hrvType,
                 quantity: HKQuantity(unit: HKUnit.secondUnit(with: .milli), doubleValue: hkSDNN),
                 start: hrvStart,
                 end: hrvEnd,
-                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
-            ))
-        }
-
-        if let vo2Type = HKObjectType.quantityType(forIdentifier: .vo2Max) {
-            let vo2Unit = HKUnit.literUnit(with: .milli)
-                .unitDivided(by: HKUnit.gramUnit(with: .kilo).unitMultiplied(by: .minute()))
-            let sid = "glacierwatch.vo2.\(dayKey)"
-            quantitySamples.append(HKQuantitySample(
-                type: vo2Type,
-                quantity: HKQuantity(unit: vo2Unit, doubleValue: snapshot.vo2Max),
-                start: tenMinAgo,
-                end: now,
-                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
-            ))
-        }
-
-        // 仅在有真实手表步数/热量时按天覆盖写入，避免重复叠加
-        if isLiveWatchData && snapshot.todaySteps > 0, let stepType = HKObjectType.quantityType(forIdentifier: .stepCount) {
-            let sid = "glacierwatch.steps.\(dayKey)"
-            quantitySamples.append(HKQuantitySample(
-                type: stepType,
-                quantity: HKQuantity(unit: .count(), doubleValue: Double(snapshot.todaySteps)),
-                start: dayStart,
-                end: now,
-                metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
-            ))
-        }
-
-        if isLiveWatchData && snapshot.activeCalories > 0, let energyType = HKObjectType.quantityType(forIdentifier: .activeEnergyBurned) {
-            let sid = "glacierwatch.kcal.\(dayKey)"
-            quantitySamples.append(HKQuantitySample(
-                type: energyType,
-                quantity: HKQuantity(unit: .kilocalorie(), doubleValue: Double(snapshot.activeCalories)),
-                start: dayStart,
-                end: now,
                 metadata: [HKMetadataKeySyncIdentifier: sid, HKMetadataKeySyncVersion: syncVer]
             ))
         }
@@ -514,8 +544,8 @@ final class HealthKitManager: ObservableObject {
             bundle.matchedMetricsCount += 1
         }
 
-        // 9. 最近 7 天真实睡眠分期 + 昨晚睡眠评分重构
-        if let realNight = await fetchLatestSleepNight(days7Start: days7Ago, now: now, fallbackSpO2: bundle.latestSpO2 ?? 98, fallbackResp: bundle.latestRespRate ?? 14.5, fallbackHR: bundle.latestRestingHR ?? 60) {
+        // 9. 最近 7 天真实睡眠分期 + 昨晚睡眠评分重构（不捏造呼吸/心率分桶）
+        if let realNight = await fetchLatestSleepNight(days7Start: days7Ago, now: now, fallbackSpO2: bundle.latestSpO2) {
             bundle.sleepNight = realNight
             bundle.matchedMetricsCount += 1
         }
@@ -609,9 +639,7 @@ final class HealthKitManager: ObservableObject {
     private func fetchLatestSleepNight(
         days7Start: Date,
         now: Date,
-        fallbackSpO2: Int,
-        fallbackResp: Double,
-        fallbackHR: Int
+        fallbackSpO2: Int?
     ) async -> SleepNightSummary? {
         guard let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return nil }
         let pred = HKQuery.predicateForSamples(withStart: days7Start, end: now, options: [])
@@ -687,16 +715,7 @@ final class HealthKitManager: ObservableObject {
         hhmm.dateFormat = "HH:mm"
         let bedText = hhmm.string(from: bedTime)
 
-        // 构造睡眠期呼吸与心率胶囊区间（基于真实回读均值）
-        let respBuckets = (0..<10).map { i in
-            let delta = Double((i % 3) - 1) * 0.8
-            return RangeBucket(id: i, minVal: max(10, fallbackResp - 1.2 + delta), maxVal: min(22, fallbackResp + 1.4 + delta))
-        }
-        let hrBuckets = (0..<10).map { i in
-            let delta = Double((i % 4) - 1) * 2.0
-            return RangeBucket(id: i, minVal: max(45, Double(fallbackHR) - 4 + delta), maxVal: min(105, Double(fallbackHR) + 8 + delta))
-        }
-
+        let stableKey = "applehealth_\(Int(bedTime.timeIntervalSince1970 / 1800))"
         return SleepNightSummary(
             id: UUID(),
             title: "最近一晚 · Apple 健康",
@@ -717,10 +736,13 @@ final class HealthKitManager: ObservableObject {
             avgBedtimeText: bedText,
             lastBedtimeText: bedText,
             segments: latestNightSegments,
-            respiratoryBuckets: respBuckets,
-            sleepHeartRateBuckets: hrBuckets,
+            respiratoryBuckets: [],
+            sleepHeartRateBuckets: [],
             bedtimeConsistencyHours: weeklyBars.map(\.hours),
-            weeklyBars: weeklyBars
+            weeklyBars: weeklyBars,
+            stableSessionKey: stableKey,
+            source: .appleHealth,
+            isNap: totalAsleepMinutes < 180
         )
     }
 
