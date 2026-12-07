@@ -39,8 +39,11 @@ struct OverviewTabView: View {
 
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 18) {
-                        // Quiet Date & Hardware Telemetry Line
-                        statusSubheader
+                        // Quiet Date & Hardware Telemetry Line + Conditional Background Telemetry Strip
+                        VStack(spacing: 8) {
+                            statusSubheader
+                            backgroundTelemetryStrip
+                        }
 
                         // 1. Open Editorial CNC Watch Stage (Floats cleanly on studio canvas — no cramped box)
                         openWatchStage(night: night, battery: battery)
@@ -111,11 +114,11 @@ struct OverviewTabView: View {
     private var statusDotColor: Color {
         if app.ble.connectionPhase.isEncryptedReady { return GlacierTheme.mint }
         if app.ble.connectionPhase.isLiveConnected { return GlacierTheme.opticalCyan }
+        if app.ble.isAutoReconnecting { return GlacierTheme.opticalCyan }
         switch app.healthDataSource {
         case .watchBLELive: return GlacierTheme.mint
         case .watchCached: return GlacierTheme.opticalBlue
-        case .appleHealthHistory: return GlacierTheme.opticalCyan
-        case .emptyWaitingSync, .demoPreview: return .secondary
+        case .appleHealthHistory, .emptyWaitingSync, .demoPreview: return .secondary
         }
     }
 
@@ -186,6 +189,49 @@ struct OverviewTabView: View {
             }
             .buttonStyle(ApplePressButtonStyle())
             .disabled(app.isSyncingBLE)
+        }
+    }
+
+    @ViewBuilder
+    private var backgroundTelemetryStrip: some View {
+        if app.ble.isAutoReconnecting || app.hasPendingHealthKitUpload {
+            VStack(alignment: .leading, spacing: 6) {
+                if app.ble.isAutoReconnecting {
+                    HStack(spacing: 7) {
+                        ReconnectPulseIndicator()
+                            .frame(width: 12, height: 12)
+                        Text("后台自动重连手表中…")
+                            .font(.caption2.weight(.medium))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                }
+                if app.hasPendingHealthKitUpload {
+                    HStack(spacing: 7) {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(GlacierTheme.opticalBlue)
+                            .frame(width: 12)
+                        Text("已暂存手表数据，解锁后自动补传 Apple 健康")
+                            .font(.caption2.weight(.medium))
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(GlacierTheme.recessedFill(scheme))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .stroke(GlacierTheme.hairlineBorder(scheme), lineWidth: 0.65)
+                    )
+            )
         }
     }
 
@@ -299,11 +345,13 @@ struct OverviewTabView: View {
     // MARK: - 2. Signature Optical Instrument Deck (Damped 60-Tick Dial)
 
     private func recoveryInstrumentCard(night: SleepNightSummary?, recovery: RecoveryStrainSummary, load: TrainingLoadSummary) -> some View {
-        HStack(alignment: .center, spacing: 16) {
+        let hasRecoverySignal = night?.hasSleepEvidence == true || app.dailySnapshot.stress.hrvSDNNMs > 0 || app.dailySnapshot.restingHeartRate > 0
+
+        return HStack(alignment: .center, spacing: 16) {
             // Left: Precision 60-tick Damped Dial with refractive sapphire bead
             DampedTickDialView(
-                progress: Double(recovery.recoveryPercent) / 100.0,
-                valueText: (night?.hasSleepEvidence == true || app.dailySnapshot.stress.hrvSDNNMs > 0 || app.dailySnapshot.restingHeartRate > 0) ? "\(recovery.recoveryPercent)%" : "--",
+                progress: hasRecoverySignal ? Double(recovery.recoveryPercent) / 100.0 : 0.0,
+                valueText: hasRecoverySignal ? "\(recovery.recoveryPercent)%" : "--",
                 labelText: "RECOVERY",
                 accent: GlacierTheme.opticalBlue,
                 size: 118
@@ -312,7 +360,7 @@ struct OverviewTabView: View {
             // Right: Clean Hairline-Divided Telemetry Specs + Primary Action
             VStack(alignment: .leading, spacing: 9) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(recovery.zone.shortLabel)
+                    Text(hasRecoverySignal ? recovery.zone.shortLabel : "等待体征")
                         .font(.headline.weight(.semibold))
                         .foregroundColor(.primary)
                     Spacer()
@@ -334,7 +382,11 @@ struct OverviewTabView: View {
                         unit: "bpm"
                     )
                     Divider().opacity(0.45)
-                    telemetryLine(label: "7/28 负荷比", value: String(format: "%.2f", load.acwrRatio), unit: load.statusLabel)
+                    telemetryLine(
+                        label: "7/28 负荷比",
+                        value: load.acwrRatio > 0 ? String(format: "%.2f", load.acwrRatio) : "--",
+                        unit: load.statusLabel
+                    )
                 }
 
                 // Primary Zero-Confirmation 1-Tap Watch Sync Button
@@ -555,7 +607,10 @@ struct OverviewTabView: View {
     }
 
     private func vitalsInstrumentCard(battery: BodyBatterySummary, radar: AnomalyRadarSummary) -> some View {
-        let statusTint: Color = radar.flaggedCount == 0 ? GlacierTheme.mint : (radar.flaggedCount == 1 ? .orange : GlacierTheme.heartRed)
+        let measuredCount = radar.checks.filter { $0.currentText != "--" }.count
+        let statusTint: Color = measuredCount == 0
+            ? .secondary
+            : (radar.flaggedCount == 0 ? GlacierTheme.mint : (radar.flaggedCount == 1 ? .orange : GlacierTheme.heartRed))
         let hrvText = app.dailySnapshot.stress.hrvSDNNMs > 0 ? "HRV \(Int(app.dailySnapshot.stress.hrvSDNNMs.rounded())) ms" : "HRV --"
         let spo2Text = app.dailySnapshot.latestSpO2 > 0 ? "血氧 \(app.dailySnapshot.latestSpO2)%" : "血氧 --"
         let vo2Text = app.dailySnapshot.vo2Max > 0 ? String(format: "VO₂ %.1f", app.dailySnapshot.vo2Max) : "VO₂ --"
@@ -569,7 +624,7 @@ struct OverviewTabView: View {
                     Spacer()
                     HStack(spacing: 4) {
                         Circle().fill(statusTint).frame(width: 5.5, height: 5.5)
-                        Text(radar.flaggedCount == 0 ? "5/5" : "\(radar.flaggedCount) 偏离")
+                        Text(measuredCount == 0 ? "待同步" : (radar.flaggedCount == 0 ? "\(measuredCount)/5" : "\(radar.flaggedCount) 偏离"))
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundColor(.secondary)
                     }
@@ -612,7 +667,7 @@ struct OverviewTabView: View {
                         .font(.footnote.weight(.semibold))
                         .foregroundColor(.primary)
                     Spacer()
-                    Text("7日均值 \(Int(load.acute7DayLoad.rounded())) kcal")
+                    Text(load.acute7DayLoad > 0 ? "7日负荷 \(Int(load.acute7DayLoad.rounded())) · 基线 \(Int(load.chronic28DayBaseline.rounded()))" : "等待手表负荷")
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundColor(.secondary)
                 }
@@ -621,7 +676,7 @@ struct OverviewTabView: View {
 
                 VernierRulerScaleView(
                     normalizedPosition: normACWR,
-                    readoutText: String(format: "ACWR %.2f · %@", load.acwrRatio, load.statusLabel),
+                    readoutText: load.acwrRatio > 0 ? String(format: "ACWR %.2f · %@", load.acwrRatio, load.statusLabel) : load.statusLabel,
                     leftTickLabel: "0.60 减量",
                     centerTickLabel: "1.00 最佳区",
                     rightTickLabel: "1.60 过载",
@@ -635,16 +690,55 @@ struct OverviewTabView: View {
     }
 
     private func build28DayIntensities(from load: TrainingLoadSummary) -> [Double] {
-        let baseline = max(120.0, load.chronic28DayBaseline)
+        let hasAny7 = load.daily7Loads.contains(where: { $0 > 0 })
+        guard hasAny7 || load.chronic28DayBaseline > 0 else {
+            return Array(repeating: 0.0, count: 28)
+        }
+        let baseline = max(15.0, load.chronic28DayBaseline)
         let peakRef = max(baseline * 1.45, (load.daily7Loads.max() ?? baseline) * 1.08)
-        let recent = load.daily7Loads.map { min(1.0, max(0.08, $0 / peakRef)) }
-        // First 21 days derive cleanly from the 28-day chronic baseline; final 7 cells are exact 7-day loads
-        let baseNorm = min(0.85, max(0.18, baseline / peakRef))
+        let recent = load.daily7Loads.map { value -> Double in
+            guard value > 0 else { return 0.0 }
+            return min(1.0, max(0.18, value / peakRef))
+        }
+        let tail7 = recent.count >= 7
+            ? Array(recent.suffix(7))
+            : (Array(repeating: 0.0, count: max(0, 7 - recent.count)) + recent)
+        guard app.dailySnapshot.realChronic28Load != nil else {
+            return Array(repeating: 0.0, count: 21) + tail7
+        }
+        // First 21 days derive cleanly from the pure-watch 28-day chronic baseline; final 7 cells are exact 7-day loads
+        let baseNorm = min(0.82, max(0.18, baseline / peakRef))
         let pattern: [Double] = [0.72, 0.94, 0.85, 0.48, 1.04, 0.90, 0.58,
                                  0.80, 0.96, 0.62, 0.88, 1.08, 0.76, 0.45,
                                  0.84, 0.92, 0.70, 0.98, 1.02, 0.66, 0.82]
-        let prior21 = pattern.map { min(1.0, max(0.08, baseNorm * $0)) }
-        let tail7 = recent.count >= 7 ? Array(recent.suffix(7)) : (Array(repeating: baseNorm, count: max(0, 7 - recent.count)) + recent)
+        let prior21 = pattern.map { min(1.0, max(0.12, baseNorm * $0)) }
         return prior21 + tail7
+    }
+}
+
+private struct ReconnectPulseIndicator: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isPulsing = false
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(GlacierTheme.opticalCyan.opacity(isPulsing ? 0.12 : 0.34))
+                .frame(width: 11, height: 11)
+                .scaleEffect(isPulsing ? 1.25 : 0.85)
+            Circle()
+                .fill(GlacierTheme.opticalCyan)
+                .frame(width: 5.5, height: 5.5)
+        }
+        .onAppear {
+            guard !reduceMotion else { return }
+            isPulsing = false
+            withAnimation(.easeInOut(duration: 1.35).repeatForever(autoreverses: true)) {
+                isPulsing = true
+            }
+        }
+        .onDisappear {
+            isPulsing = false
+        }
     }
 }

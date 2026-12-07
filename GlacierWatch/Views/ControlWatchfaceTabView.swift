@@ -7,13 +7,10 @@ struct ControlWatchfaceTabView: View {
 
     @State private var newKeywordInput: String = ""
     @State private var smsTestSample: String = "【某商城】限时特惠满300减80优惠券已到账，拒收请回T退订"
-    @State private var showAddAlarmSheet: Bool = false
+    @State private var alarmEditorMode: AlarmEditorMode? = nil
     @State private var showBodyProfileSheet: Bool = false
     @State private var showWatchfaceFileImporter: Bool = false
     @State private var showWatchfaceStudioSheet: Bool = false
-    @State private var newAlarmDate: Date = Calendar.current.date(bySettingHour: 7, minute: 30, second: 0, of: Date()) ?? Date()
-    @State private var newAlarmLabel: String = "每天"
-    @State private var newAlarmRepeatMask: UInt8 = 0x7F
 
     var body: some View {
         NavigationStack {
@@ -97,33 +94,9 @@ struct ControlWatchfaceTabView: View {
             WatchfaceStudioSheet()
                 .environmentObject(app)
         }
-        .sheet(isPresented: $showAddAlarmSheet) {
-            NavigationView {
-                Form {
-                    DatePicker("闹钟时间", selection: $newAlarmDate, displayedComponents: .hourAndMinute)
-                        .datePickerStyle(.wheel)
-                    Picker("重复周期", selection: $newAlarmRepeatMask) {
-                        Text("每天").tag(UInt8(0x7F))
-                        Text("工作日").tag(UInt8(0b0011111))
-                        Text("仅一次").tag(UInt8(0))
-                    }
-                    .pickerStyle(.segmented)
-                    TextField("备注标签（例如：起床）", text: $newAlarmLabel)
-                }
-                .navigationTitle("添加手表闹钟")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("取消") { showAddAlarmSheet = false } }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("写入手表") {
-                            let comps = Calendar.current.dateComponents([.hour, .minute], from: newAlarmDate)
-                            app.addAlarm(hour: comps.hour ?? 7, minute: comps.minute ?? 30, label: newAlarmLabel, repeatMask: newAlarmRepeatMask)
-                            showAddAlarmSheet = false
-                        }
-                    }
-                }
-            }
-            .navigationViewStyle(.stack)
+        .sheet(item: $alarmEditorMode) { mode in
+            AlarmEditorSheet(mode: mode)
+                .environmentObject(app)
         }
         .fileImporter(
             isPresented: $showWatchfaceFileImporter,
@@ -824,10 +797,26 @@ struct ControlWatchfaceTabView: View {
         .glacierCard()
     }
 
+    fileprivate static func alarmUnsupportedNoticeText(firmwareVersion: String?) -> String {
+        if let raw = firmwareVersion {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let version = (trimmed.hasPrefix("v") || trimmed.hasPrefix("V")) ? trimmed : "v\(trimmed)"
+                return "手表固件 \(version) 未开放蓝牙闹钟同步接口，请直接在手表「闹钟」应用内增改，避免本地与表端不一致。"
+            }
+        }
+        return "当前手表固件未响应蓝牙闹钟同步指令，请直接在手表「闹钟」应用内增改，避免本地与表端不一致。"
+    }
+
     private var alarmsCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let isUnsupported = app.isAlarmBLESyncUnsupportedOnFirmware
+        let isPending = app.isAlarmMutationPending
+        let isControlsDisabled = isUnsupported || isPending
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("手表闹钟（双向同步）").font(.system(size: 13.5, weight: .bold))
+                Text(isUnsupported ? "手表闹钟（表端本地）" : "手表闹钟（双向同步）")
+                    .font(.system(size: 13.5, weight: .bold))
                 Spacer()
                 Button {
                     app.refreshAlarmsFromWatch()
@@ -839,30 +828,132 @@ struct ControlWatchfaceTabView: View {
                         .background(Circle().fill(GlacierTheme.accentBlue.opacity(0.14)))
                 }
                 .buttonStyle(.plain)
+                .disabled(isControlsDisabled)
+                .opacity(isControlsDisabled ? 0.45 : 1.0)
                 .accessibilityLabel("刷新真表闹钟")
 
-                Button("+ 添加闹钟") { showAddAlarmSheet = true }
-                    .font(.system(size: 11.5, weight: .bold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Capsule().fill(GlacierTheme.accentBlue))
+                Button("+ 添加闹钟") {
+                    alarmEditorMode = .add
+                }
+                .font(.system(size: 11.5, weight: .bold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(GlacierTheme.accentBlue))
+                .buttonStyle(.plain)
+                .disabled(isControlsDisabled)
+                .opacity(isControlsDisabled ? 0.45 : 1.0)
             }
+
+            if isUnsupported {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.orange)
+                        .padding(.top, 1)
+                    Text(Self.alarmUnsupportedNoticeText(firmwareVersion: app.ble.hardwareInfo.firmwareVersion))
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(GlacierTheme.recessedFill(scheme))
+                )
+            } else if !app.ble.connectionPhase.isEncryptedReady {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(.orange)
+                    Text("未连接手表加密通道，请先连接手表后再增改闹钟")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(GlacierTheme.recessedFill(scheme))
+                )
+            }
+
+            if isPending {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("正在同步闹钟指令，等待手表确认…")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(GlacierTheme.recessedFill(scheme))
+                )
+            }
+
             if app.alarms.isEmpty {
-                Text("手表当前暂无闹钟，点右上角「+ 添加闹钟」即可直接写入 Redmi Watch 2。")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.secondary)
+                if isUnsupported {
+                    Text("手表闹钟仅保存于表端本地，请在手表「闹钟」应用内查看与设置。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                } else {
+                    Text("手表当前暂无已同步闹钟，连接支持蓝牙闹钟同步的固件后可点右上角「+ 添加闹钟」写入并等待手表确认。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                }
             }
+
             ForEach(app.alarms) { alarm in
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(alarm.formattedTime).font(.system(size: 20, weight: .bold, design: .rounded))
-                        Text(alarm.label).font(.system(size: 11)).foregroundColor(.secondary)
+                let subtitle = Self.alarmSubtitle(for: alarm)
+                HStack(spacing: 10) {
+                    Button {
+                        alarmEditorMode = .edit(alarm)
+                    } label: {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(alarm.formattedTime)
+                                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundColor(alarm.isEnabled ? .primary : .secondary)
+                                HStack(spacing: 4) {
+                                    Text(subtitle)
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                    if !isUnsupported {
+                                        Image(systemName: "pencil")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .foregroundColor(.secondary.opacity(0.65))
+                                    }
+                                }
+                            }
+                            Spacer(minLength: 4)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    Spacer()
-                    Toggle("", isOn: Binding(get: { alarm.isEnabled }, set: { _ in app.toggleAlarm(alarm) }))
-                        .labelsHidden()
-                        .tint(GlacierTheme.accentBlue)
+                    .buttonStyle(.plain)
+                    .disabled(isControlsDisabled)
+                    .opacity(isControlsDisabled ? 0.65 : 1.0)
+                    .accessibilityLabel("编辑闹钟 \(alarm.formattedTime)，\(subtitle)")
+
+                    Toggle("", isOn: Binding(
+                        get: { alarm.isEnabled },
+                        set: { newValue in
+                            if newValue != alarm.isEnabled {
+                                app.toggleAlarm(alarm)
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .tint(GlacierTheme.accentBlue)
+                    .disabled(isControlsDisabled)
+
                     Button {
                         app.deleteAlarm(alarm)
                     } label: {
@@ -873,12 +964,39 @@ struct ControlWatchfaceTabView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(isControlsDisabled)
+                    .opacity(isControlsDisabled ? 0.45 : 1.0)
                     .accessibilityLabel("删除闹钟 \(alarm.formattedTime)")
                 }
                 if alarm.id != app.alarms.last?.id { Divider() }
             }
         }
         .glacierCard()
+    }
+
+    fileprivate static func cleanedCustomLabel(for alarm: WatchAlarm) -> String {
+        let trimmed = alarm.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return ""
+        }
+        let summary = alarm.repeatSummaryText
+        if trimmed == summary {
+            return ""
+        }
+        let mask = alarm.repeatMask & 0x7F
+        if trimmed == "自定义" && mask != 0x7F && mask != 0b0011111 {
+            return ""
+        }
+        return trimmed
+    }
+
+    private static func alarmSubtitle(for alarm: WatchAlarm) -> String {
+        let summary = alarm.repeatSummaryText
+        let customLabel = cleanedCustomLabel(for: alarm)
+        if customLabel.isEmpty {
+            return summary
+        }
+        return "\(summary) · \(customLabel)"
     }
 
     private var sensorsAndProfileCard: some View {
@@ -962,5 +1080,269 @@ struct ControlWatchfaceTabView: View {
                 .labelsHidden()
                 .tint(GlacierTheme.accentBlue)
         }
+    }
+}
+
+private enum AlarmEditorMode: Identifiable {
+    case add
+    case edit(WatchAlarm)
+
+    var id: String {
+        switch self {
+        case .add:
+            return "add"
+        case .edit(let alarm):
+            return "edit-\(alarm.id.uuidString)"
+        }
+    }
+}
+
+private struct AlarmEditorSheet: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var app: AppState
+
+    let mode: AlarmEditorMode
+
+    @State private var alarmDate: Date
+    @State private var newAlarmLabel: String
+    @State private var repeatMask: UInt8
+
+    private struct RepeatPreset: Identifiable {
+        let title: String
+        let mask: UInt8
+
+        var id: UInt8 { mask }
+    }
+
+    private static let repeatPresets: [RepeatPreset] = [
+        RepeatPreset(title: "每天", mask: 0x7F),
+        RepeatPreset(title: "工作日", mask: 0b0011111),
+        RepeatPreset(title: "周末", mask: 0b1100000),
+        RepeatPreset(title: "仅一次", mask: 0)
+    ]
+
+    init(mode: AlarmEditorMode) {
+        self.mode = mode
+        switch mode {
+        case .add:
+            let defaultDate = Calendar.current.date(bySettingHour: 7, minute: 30, second: 0, of: Date()) ?? Date()
+            _alarmDate = State(initialValue: defaultDate)
+            _newAlarmLabel = State(initialValue: "")
+            _repeatMask = State(initialValue: 0x7F)
+        case .edit(let alarm):
+            let safeHour = max(0, min(23, alarm.hour))
+            let safeMinute = max(0, min(59, alarm.minute))
+            let existingDate = Calendar.current.date(bySettingHour: safeHour, minute: safeMinute, second: 0, of: Date()) ?? Date()
+            _alarmDate = State(initialValue: existingDate)
+            _newAlarmLabel = State(initialValue: ControlWatchfaceTabView.cleanedCustomLabel(for: alarm))
+            _repeatMask = State(initialValue: alarm.repeatMask & 0x7F)
+        }
+    }
+
+    private var isEditing: Bool {
+        if case .edit = mode {
+            return true
+        }
+        return false
+    }
+
+    private var navigationTitleText: String {
+        isEditing ? "编辑手表闹钟" : "添加手表闹钟"
+    }
+
+    private var confirmButtonTitle: String {
+        isEditing ? "保存修改" : "写入手表"
+    }
+
+    private var unselectedPillFill: Color {
+        scheme == .dark ? Color.white.opacity(0.11) : GlacierTheme.recessedFill(scheme)
+    }
+
+    private var isSubmitDisabled: Bool {
+        !app.ble.connectionPhase.isEncryptedReady
+            || app.isAlarmBLESyncUnsupportedOnFirmware
+            || app.isAlarmMutationPending
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if app.isAlarmBLESyncUnsupportedOnFirmware {
+                    Section {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "info.circle")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.orange)
+                                .padding(.top, 1)
+                            Text(ControlWatchfaceTabView.alarmUnsupportedNoticeText(firmwareVersion: app.ble.hardwareInfo.firmwareVersion))
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                } else if !app.ble.connectionPhase.isEncryptedReady {
+                    Section {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.circle")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.orange)
+                            Text("未连接手表加密通道，请先连接手表后再增改闹钟")
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+
+                if app.isAlarmMutationPending {
+                    Section {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("正在同步闹钟指令，等待手表确认…")
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+
+                Section(header: Text("闹钟时间")) {
+                    DatePicker("闹钟时间", selection: $alarmDate, displayedComponents: .hourAndMinute)
+                        .datePickerStyle(.wheel)
+                        .labelsHidden()
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+
+                Section(header:
+                    HStack {
+                        Text("重复周期")
+                        Spacer()
+                        Text(WatchAlarm.repeatSummary(for: repeatMask))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(GlacierTheme.accentBlue)
+                    }
+                    .textCase(nil)
+                ) {
+                    HStack(spacing: 8) {
+                        ForEach(Self.repeatPresets) { preset in
+                            let selected = (repeatMask & 0x7F) == preset.mask
+                            Button {
+                                repeatMask = preset.mask
+                            } label: {
+                                Text(preset.title)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundColor(selected ? .white : .primary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        Capsule()
+                                            .fill(selected ? GlacierTheme.accentBlue : unselectedPillFill)
+                                    )
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(selected ? AccessibilityTraits.isSelected : AccessibilityTraits())
+                        }
+                    }
+                    .padding(.vertical, 2)
+
+                    HStack(spacing: 4) {
+                        ForEach(WatchAlarm.weekdayBitSpecs) { spec in
+                            let bitMask = UInt8(1 << spec.bit)
+                            let selected = (repeatMask & bitMask) != 0
+                            Button {
+                                toggleWeekdayBit(spec.bit)
+                            } label: {
+                                Text(spec.shortName)
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(selected ? .white : .primary)
+                                    .frame(width: 34, height: 34)
+                                    .background(
+                                        Circle()
+                                            .fill(selected ? GlacierTheme.accentBlue : unselectedPillFill)
+                                    )
+                                    .frame(maxWidth: .infinity)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(spec.fullName)
+                            .accessibilityAddTraits(selected ? AccessibilityTraits.isSelected : AccessibilityTraits())
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section(header: Text("备注标签")) {
+                    HStack(spacing: 8) {
+                        TextField("备注标签（可选，例如：起床）", text: $newAlarmLabel)
+                        if !newAlarmLabel.isEmpty {
+                            Button {
+                                newAlarmLabel = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 15))
+                                    .foregroundColor(.secondary.opacity(0.7))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清空备注标签")
+                        }
+                    }
+                }
+            }
+            .navigationTitle(navigationTitleText)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(confirmButtonTitle) {
+                        commitAlarm()
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                    .disabled(isSubmitDisabled)
+                }
+            }
+        }
+    }
+
+    private func toggleWeekdayBit(_ bit: Int) {
+        let bitMask = UInt8(1 << bit)
+        if (repeatMask & bitMask) != 0 {
+            repeatMask = (repeatMask & ~bitMask) & 0x7F
+        } else {
+            repeatMask = (repeatMask | bitMask) & 0x7F
+        }
+    }
+
+    private func commitAlarm() {
+        guard !isSubmitDisabled else { return }
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: alarmDate)
+        let hour = comps.hour ?? 7
+        let minute = comps.minute ?? 30
+        let trimmedLabel = newAlarmLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedMask = repeatMask & 0x7F
+
+        switch mode {
+        case .add:
+            app.addAlarm(
+                hour: hour,
+                minute: minute,
+                label: trimmedLabel,
+                repeatMask: normalizedMask
+            )
+        case .edit(let existing):
+            let latest = app.alarms.first(where: { $0.id == existing.id })
+                ?? (existing.firmwareIndex > 0 ? app.alarms.first(where: { $0.firmwareIndex == existing.firmwareIndex }) : nil)
+                ?? existing
+            var updated = latest
+            updated.hour = hour
+            updated.minute = minute
+            updated.label = trimmedLabel
+            updated.repeatMask = normalizedMask
+            app.updateAlarm(updated)
+        }
+        dismiss()
     }
 }

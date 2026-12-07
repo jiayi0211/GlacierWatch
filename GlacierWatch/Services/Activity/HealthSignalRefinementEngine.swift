@@ -1051,6 +1051,7 @@ enum HealthSignalRefinementEngine {
         let hasAnySleepFiles: Bool
         let unsupportedSleepVersions: [String]
         let unsupportedActivityLabels: [String]
+        let corruptedFileDetails: [String]
         let oxygen: OxygenAnalysis
         let hrv: HRVAnalysis
         let latestDailySummary: ParsedDailySummary?
@@ -1109,6 +1110,11 @@ enum HealthSignalRefinementEngine {
         var hrvWindowStart: Date?
         var hrvWindowEnd: Date?
         var hrvSourceFileIDHex: String?
+        /// 纯手表 28 天本地归档聚合基线与负荷（不依赖 Apple 健康回读）
+        var watchDaily7Loads: [Double]?
+        var watchChronic28Load: Double?
+        var watchBaselineRestingHR: Double?
+        var watchBaselineHRVMs: Double?
         /// 标记本次补丁中至少有一项来自真实手表今日或最新睡眠数据
         var hasAnyRealMetric: Bool {
             todaySteps != nil || activeCalories != nil || distanceMeters != nil || standHours != nil
@@ -1132,6 +1138,7 @@ enum HealthSignalRefinementEngine {
         now: Date = Date()
     ) -> ArchiveProcessingOutput {
         var dailyMinutes: [ParsedDailyMinuteRecord] = []
+        var allDailySummaries: [ParsedDailySummary] = []
         var latestSummary: ParsedDailySummary? = nil
         var todaySummary: ParsedDailySummary? = nil
         var sleepDetailsList: [ParsedSleepDetails] = []
@@ -1140,6 +1147,7 @@ enum HealthSignalRefinementEngine {
         var diagnostics: [String: RawHealthArchive.ParseDiagnostic] = [:]
         var unsupportedSleepVersionSet: Set<String> = []
         var unsupportedActivityLabelSet: Set<String> = []
+        var corruptedDetailsList: [String] = []
 
         var parsedCount = 0
         var partialCount = 0
@@ -1176,6 +1184,7 @@ enum HealthSignalRefinementEngine {
                     nextDayStart: nextDayStart,
                     futureCap: futureCap,
                     dailyMinutes: &dailyMinutes,
+                    allDailySummaries: &allDailySummaries,
                     latestSummary: &latestSummary,
                     todaySummary: &todaySummary,
                     sleepDetailsList: &sleepDetailsList,
@@ -1193,6 +1202,7 @@ enum HealthSignalRefinementEngine {
                     nextDayStart: nextDayStart,
                     futureCap: futureCap,
                     dailyMinutes: &dailyMinutes,
+                    allDailySummaries: &allDailySummaries,
                     latestSummary: &latestSummary,
                     todaySummary: &todaySummary,
                     sleepDetailsList: &sleepDetailsList,
@@ -1215,8 +1225,12 @@ enum HealthSignalRefinementEngine {
                 }
                 diagnostics[entry.id] = .init(status: .unsupportedVersion, summary: detail, errorOffset: nil, updatedAt: now)
 
-            case .corrupted(_, let offset, let reason):
-                if item.isLatestForFileID { corruptedCount += 1 }
+            case .corrupted(let fileID, let offset, let reason):
+                if item.isLatestForFileID {
+                    corruptedCount += 1
+                    let label = fileID?.humanLabel ?? entry.fileIDHex
+                    corruptedDetailsList.append("\(label)：\(reason)")
+                }
                 diagnostics[entry.id] = .init(status: .corrupted, summary: reason, errorOffset: offset, updatedAt: now)
             }
         }
@@ -1281,7 +1295,7 @@ enum HealthSignalRefinementEngine {
         }
 
         let combinedHRV = primarySleepFusion?.hrv ?? .unavailable(reason: "尚未采集到包含 Type 1 RR 间期的原始睡眠文件")
-        let patch = buildDailyPatch(
+        var patch = buildDailyPatch(
             dayKey: DailyHealthSnapshot.makeDayKey(now),
             todaySummary: todaySummary,
             todayMinutes: todayMinutes,
@@ -1294,6 +1308,19 @@ enum HealthSignalRefinementEngine {
             hrv: combinedHRV
         )
 
+        // 纯手表 28 天本地历史基线与 7/28 日负荷聚合（完全基于本地 RawHealthArchive，不回读 Apple 健康！）
+        let watchBaselines = computeWatch28DayBaselines(
+            allDailySummaries: allDailySummaries,
+            allMinutes: mergedMinutes,
+            allSleepFusions: allFusions,
+            dayStartDate: dayStartDate,
+            futureCap: futureCap
+        )
+        patch.watchDaily7Loads = watchBaselines.daily7Loads
+        patch.watchChronic28Load = watchBaselines.chronic28Load
+        patch.watchBaselineRestingHR = watchBaselines.baselineRestingHR
+        patch.watchBaselineHRVMs = watchBaselines.baselineHRVMs
+
         let unsupportedSleepVersions = unsupportedSleepVersionSet.sorted()
         let unsupportedActivityLabels = unsupportedActivityLabelSet.sorted()
         let hasAnySleepFiles = !sleepDetailsList.isEmpty || !sleepStagesList.isEmpty || !unsupportedSleepVersions.isEmpty
@@ -1304,6 +1331,7 @@ enum HealthSignalRefinementEngine {
             hasAnySleepFiles: hasAnySleepFiles,
             unsupportedSleepVersions: unsupportedSleepVersions,
             unsupportedActivityLabels: unsupportedActivityLabels,
+            corruptedFileDetails: corruptedDetailsList,
             oxygen: combinedOxygen,
             hrv: combinedHRV,
             latestDailySummary: todaySummary ?? latestSummary,
@@ -1331,6 +1359,7 @@ enum HealthSignalRefinementEngine {
         nextDayStart: UInt32,
         futureCap: UInt32,
         dailyMinutes: inout [ParsedDailyMinuteRecord],
+        allDailySummaries: inout [ParsedDailySummary],
         latestSummary: inout ParsedDailySummary?,
         todaySummary: inout ParsedDailySummary?,
         sleepDetailsList: inout [ParsedSleepDetails],
@@ -1345,6 +1374,7 @@ enum HealthSignalRefinementEngine {
             dailyMinutes.append(contentsOf: d.records)
         case .dailySummary(let s):
             guard isLatestForFileID else { return }
+            allDailySummaries.append(s)
             if let cur = latestSummary {
                 if s.fileID.timestamp >= cur.fileID.timestamp { latestSummary = s }
             } else {
@@ -1529,6 +1559,122 @@ enum HealthSignalRefinementEngine {
         }
 
         return patch
+    }
+
+    /// 纯手表 28 天本地归档聚合：从历史 DailySummary / DailyDetails / Sleep RR 计算 7/28 日负荷与静息心率/HRV 个人基线
+    private static func computeWatch28DayBaselines(
+        allDailySummaries: [ParsedDailySummary],
+        allMinutes: [ParsedDailyMinuteRecord],
+        allSleepFusions: [SleepFusionResult],
+        dayStartDate: Date,
+        futureCap: UInt32
+    ) -> (daily7Loads: [Double]?, chronic28Load: Double?, baselineRestingHR: Double?, baselineHRVMs: Double?) {
+        let cal = Calendar.current
+        // 预计算 28 个自然日时间区间 [startTS, endTS)，零 DateFormatter 跨线程竞争、DST 安全且对数级分桶
+        var dayStarts: [UInt32] = []
+        dayStarts.reserveCapacity(29)
+        for offset in -27...1 {
+            guard let d = cal.date(byAdding: .day, value: offset, to: dayStartDate) else {
+                return (nil, nil, nil, nil)
+            }
+            dayStarts.append(UInt32(max(0, d.timeIntervalSince1970)))
+        }
+        guard dayStarts.count == 29 else { return (nil, nil, nil, nil) }
+        let windowStartTS = dayStarts[0]
+        let windowEndTS = dayStarts[28]
+        let windowStartDate = Date(timeIntervalSince1970: TimeInterval(windowStartTS))
+        let futureCapDate = Date(timeIntervalSince1970: TimeInterval(futureCap))
+
+        func dayBucketIndex(for ts: UInt32) -> Int? {
+            guard ts >= windowStartTS && ts < windowEndTS && ts <= futureCap else { return nil }
+            var lo = 0
+            var hi = 27
+            while lo <= hi {
+                let mid = (lo + hi) >> 1
+                if ts < dayStarts[mid] {
+                    hi = mid - 1
+                } else if ts >= dayStarts[mid + 1] {
+                    lo = mid + 1
+                } else {
+                    return mid
+                }
+            }
+            return nil
+        }
+
+        // 1. 按自然日汇总手表每日活动热量与静息心率（同日多份 Summary 按最新时间戳确定性胜出）
+        var summaryCalsByDay = Array(repeating: 0, count: 28)
+        var minuteCalsByDay = Array(repeating: 0, count: 28)
+        var rhrByDay: [(ts: UInt32, rhr: Int)?] = Array(repeating: nil, count: 28)
+
+        for s in allDailySummaries {
+            guard let idx = dayBucketIndex(for: s.fileID.timestamp) else { continue }
+            if let kcal = s.activeCalories {
+                summaryCalsByDay[idx] = max(summaryCalsByDay[idx], Int(kcal))
+            }
+            if let rhr = s.hrResting, (35...120).contains(rhr) {
+                if let existing = rhrByDay[idx] {
+                    if s.fileID.timestamp >= existing.ts {
+                        rhrByDay[idx] = (s.fileID.timestamp, Int(rhr))
+                    }
+                } else {
+                    rhrByDay[idx] = (s.fileID.timestamp, Int(rhr))
+                }
+            }
+        }
+        for m in allMinutes {
+            guard let kcal = m.activeCalories, kcal > 0,
+                  let idx = dayBucketIndex(for: m.timestamp) else { continue }
+            minuteCalsByDay[idx] += kcal
+        }
+
+        var loads28: [Double] = []
+        loads28.reserveCapacity(28)
+        var activeDaysCount = 0
+        var activeDaysLoadSum = 0.0
+        for idx in 0..<28 {
+            let kcal = max(summaryCalsByDay[idx], minuteCalsByDay[idx])
+            let load = kcal > 0 ? ((Double(kcal) * 0.22 * 10.0).rounded() / 10.0) : 0.0
+            loads28.append(load)
+            if load > 0 {
+                activeDaysCount += 1
+                activeDaysLoadSum += load
+            }
+        }
+
+        let daily7Loads: [Double]?
+        let chronic28Load: Double?
+        if activeDaysCount >= 2, loads28.count == 28 {
+            daily7Loads = Array(loads28.suffix(7))
+            chronic28Load = max(1.0, (activeDaysLoadSum / Double(activeDaysCount) * 10.0).rounded() / 10.0)
+        } else {
+            daily7Loads = nil
+            chronic28Load = nil
+        }
+
+        // 2. 静息心率 28 天个人中位数基线（优先使用非今日的历史样本，至少 2 天起算）
+        let priorRHRs = rhrByDay.prefix(27).compactMap { $0.map { Double($0.rhr) } }.sorted()
+        let allRHRs = rhrByDay.compactMap { $0.map { Double($0.rhr) } }.sorted()
+        let rhrPool = priorRHRs.count >= 3 ? priorRHRs : (allRHRs.count >= 2 ? allRHRs : [])
+        let baselineRHR: Double? = rhrPool.isEmpty ? nil : medianDouble(rhrPool)
+
+        // 3. 手表实测 Type 1 RR HRV 28 天个人中位数基线（至少 2 晚实测 RR 起算）
+        let hrvPool = allSleepFusions
+            .filter { $0.wakeTime >= windowStartDate && $0.wakeTime <= futureCapDate && $0.hrv.isAvailable }
+            .compactMap { $0.hrv.sdnnMs }
+            .sorted()
+        let baselineHRV: Double? = hrvPool.count >= 2 ? medianDouble(hrvPool) : nil
+
+        return (daily7Loads, chronic28Load, baselineRHR, baselineHRV)
+    }
+
+    private static func medianDouble(_ sorted: [Double]) -> Double {
+        guard !sorted.isEmpty else { return 0 }
+        let mid = sorted.count / 2
+        if sorted.count % 2 == 1 {
+            return (sorted[mid] * 10.0).rounded() / 10.0
+        }
+        return (((sorted[mid - 1] + sorted[mid]) / 2.0) * 10.0).rounded() / 10.0
     }
 
     private static func buildSleepNightSummary(

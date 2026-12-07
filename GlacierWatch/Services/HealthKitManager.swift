@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import HealthKit
+import UIKit
 
 /// 从 Apple 健康真实回读到的历史汇总包（装机即驱动身体电量、恢复度、7日/28日训练负荷与睡眠图）
 struct HealthKitHistoryBundle {
@@ -32,9 +33,52 @@ final class HealthKitManager: ObservableObject {
     @Published var lastReadAt: Date?
 
     private let store = HKHealthStore()
+    private static let cachedWriteAuthKey = "glacierwatch.hk.cachedWriteAuthorized"
+
+    init() {
+        #if !FREE_SIGN_NO_HEALTHKIT
+        // 冷后台唤醒且设备仍锁屏时，先沿用上次解锁态核验过的授权记录，确保后台同步可正确入队待解锁补传
+        self.isAuthorized = UserDefaults.standard.bool(forKey: Self.cachedWriteAuthKey)
+        #endif
+        refreshWriteAuthorizationStatus()
+    }
 
     var isHealthDataAvailable: Bool {
         HKHealthStore.isHealthDataAvailable()
+    }
+
+    /// 同步探测已授予的 Apple 健康写入权限（冷启动或后台唤醒无需重新弹窗即可识别已授权状态！）
+    func refreshWriteAuthorizationStatus() {
+        #if FREE_SIGN_NO_HEALTHKIT
+        return
+        #else
+        guard isHealthDataAvailable else { return }
+        let updateOnMain: () -> Void = {
+            // 锁屏时 HealthKit 数据库受加密保护，authorizationStatus 可能暂时不可靠；切勿在锁屏态将已授权状态覆写为 false！
+            guard UIApplication.shared.isProtectedDataAvailable else { return }
+            let authorized = self.shareTypes.contains { self.store.authorizationStatus(for: $0) == .sharingAuthorized }
+            self.isAuthorized = authorized
+            UserDefaults.standard.set(authorized, forKey: Self.cachedWriteAuthKey)
+            if authorized {
+                if self.lastCommittedAt == nil {
+                    self.statusText = "已授权 Apple 健康（单向上传）"
+                }
+            } else if self.lastCommittedAt == nil {
+                self.statusText = "待授权 Apple 健康（单向上传）"
+            }
+        }
+        if Thread.isMainThread {
+            updateOnMain()
+        } else {
+            DispatchQueue.main.async(execute: updateOnMain)
+        }
+        #endif
+    }
+
+    /// 判定 HealthKit 报错是否因 iPhone 锁屏导致数据库加密不可写（后台唤醒同步时应入队待解锁补传）
+    static func isDatabaseInaccessibleError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == HKErrorDomain && ns.code == HKError.errorDatabaseInaccessible.rawValue
     }
 
     private var shareTypes: Set<HKSampleType> {
@@ -61,24 +105,35 @@ final class HealthKitManager: ObservableObject {
     }
 
     func requestAuthorization() async -> Bool {
+        #if FREE_SIGN_NO_HEALTHKIT
+        await MainActor.run {
+            self.isAuthorized = false
+            self.statusText = "免费自签版不支持原生 HealthKit（支持复制 JSON 写入健康）"
+        }
+        return false
+        #else
         guard isHealthDataAvailable else {
             await MainActor.run { self.statusText = "当前设备不支持 HealthKit" }
             return false
         }
         do {
             try await store.requestAuthorization(toShare: shareTypes, read: readTypes)
+            let granted = shareTypes.contains { store.authorizationStatus(for: $0) == .sharingAuthorized }
             await MainActor.run {
-                self.isAuthorized = true
-                self.statusText = "已授权 Apple 健康（单向上传）"
+                self.isAuthorized = granted
+                UserDefaults.standard.set(granted, forKey: Self.cachedWriteAuthKey)
+                self.statusText = granted ? "已授权 Apple 健康（单向上传）" : "未在系统健康中开启写入权限"
             }
-            return true
+            return granted
         } catch {
             await MainActor.run {
                 self.isAuthorized = false
+                UserDefaults.standard.set(false, forKey: Self.cachedWriteAuthKey)
                 self.statusText = "授权失败: \(error.localizedDescription)"
             }
             return false
         }
+        #endif
     }
 
     private func ensureAuthorized() async throws {
@@ -99,11 +154,18 @@ final class HealthKitManager: ObservableObject {
         #endif
     }
 
-    func saveSleepNight(_ night: SleepNightSummary) async throws -> Int {
-        try await ensureAuthorized()
-        guard let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return 0 }
+    private func isSharingAuthorized(for sampleType: HKSampleType) -> Bool {
+        store.authorizationStatus(for: sampleType) == .sharingAuthorized
+    }
 
-        let syncVer = Int(Date().timeIntervalSince1970)
+    func saveSleepNight(_ night: SleepNightSummary, syncVersion: Int? = nil) async throws -> Int {
+        try await ensureAuthorized()
+        guard let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis),
+              isSharingAuthorized(for: sleepType) else {
+            return 0
+        }
+
+        let syncVer = syncVersion ?? Int(Date().timeIntervalSince1970)
         var samples: [HKCategorySample] = []
         for seg in night.segments where seg.end > seg.start {
             // 按分钟取整稳定 SyncIdentifier，并用单调递增 SyncVersion 实现覆盖更新绝不重复写入
@@ -168,6 +230,11 @@ final class HealthKitManager: ObservableObject {
     func saveMindfulSession(start: Date, end: Date) async throws {
         try await ensureAuthorized()
         guard end > start, let mindfulType = HKObjectType.categoryType(forIdentifier: .mindfulSession) else { return }
+        guard isSharingAuthorized(for: mindfulType) else {
+            throw NSError(domain: "GlacierWatch.HealthKit", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "未在 Apple 健康中开启「正念分钟」写入权限"
+            ])
+        }
         let syncID = "glacierwatch.mindful.\(Int(start.timeIntervalSince1970 / 60))"
         let sample = HKCategorySample(
             type: mindfulType,
@@ -313,7 +380,8 @@ final class HealthKitManager: ObservableObject {
         night: SleepNightSummary?,
         extraNights: [SleepNightSummary] = [],
         snapshot: DailyHealthSnapshot,
-        isLiveWatchData: Bool = false
+        isLiveWatchData: Bool = false,
+        syncVersion: Int? = nil
     ) async throws -> String {
         try await ensureAuthorized()
         let cleanedWorkouts = await cleanupDuplicateGlacierWorkouts()
@@ -335,20 +403,25 @@ final class HealthKitManager: ObservableObject {
             }
         }
 
+        let now = Date()
+        let syncVer = syncVersion ?? Int(now.timeIntervalSince1970)
+
         var sleepCount = 0
-        for watchNight in watchNightsToUpload {
-            sleepCount += try await saveSleepNight(watchNight)
+        if let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis),
+           isSharingAuthorized(for: sleepType) {
+            for watchNight in watchNightsToUpload {
+                sleepCount += try await saveSleepNight(watchNight, syncVersion: syncVer)
+            }
         }
 
         var quantitySamples: [HKQuantitySample] = []
-        let now = Date()
         // R2-02 修复：严格按传入快照自身的 `snapshot.dayKey` 解析所属自然日窗口；无效 dayKey 拒绝写日级累计指标（绝不回退今日）！
         let snapDayRange = DailyHealthSnapshot.dateRange(forDayKey: snapshot.dayKey)
-        let syncVer = Int(now.timeIntervalSince1970)
         let bpmUnit = HKUnit.count().unitDivided(by: .minute())
 
         if snapshot.hasRealHeartRate, snapshot.currentHeartRate > 25, snapshot.currentHeartRate < 240,
-           let hrType = HKObjectType.quantityType(forIdentifier: .heartRate) {
+           let hrType = HKObjectType.quantityType(forIdentifier: .heartRate),
+           isSharingAuthorized(for: hrType) {
             let measuredEnd = snapshot.currentHeartRateMeasuredAt ?? snapDayRange.map { min(now, $0.end) } ?? now
             let measuredStart = measuredEnd.addingTimeInterval(-60)
             let sid = "glacierwatch.hr.\(Int(Calendar.current.startOfDay(for: measuredEnd).timeIntervalSince1970)).latest"
@@ -368,7 +441,8 @@ final class HealthKitManager: ObservableObject {
             let dayKey = Int(dayStart.timeIntervalSince1970)
 
             if snapshot.hasWatchRestingHR, snapshot.restingHeartRate >= 30 && snapshot.restingHeartRate <= 140,
-               let restType = HKObjectType.quantityType(forIdentifier: .restingHeartRate) {
+               let restType = HKObjectType.quantityType(forIdentifier: .restingHeartRate),
+               isSharingAuthorized(for: restType) {
                 let sid = "glacierwatch.resthr.\(dayKey)"
                 quantitySamples.append(HKQuantitySample(
                     type: restType,
@@ -381,7 +455,8 @@ final class HealthKitManager: ObservableObject {
 
             // R2-01 修复：仅当 VO₂ 确实来自手表（hasWatchVO2Max == true）时才写入，绝不把 Apple 健康回读的 VO₂ 反向写回 HealthKit！
             if snapshot.hasWatchVO2Max, snapshot.vo2Max >= 15 && snapshot.vo2Max <= 90,
-               let vo2Type = HKObjectType.quantityType(forIdentifier: .vo2Max) {
+               let vo2Type = HKObjectType.quantityType(forIdentifier: .vo2Max),
+               isSharingAuthorized(for: vo2Type) {
                 let vo2Unit = HKUnit.literUnit(with: .milli)
                     .unitDivided(by: HKUnit.gramUnit(with: .kilo).unitMultiplied(by: .minute()))
                 let sid = "glacierwatch.vo2.\(dayKey)"
@@ -395,7 +470,9 @@ final class HealthKitManager: ObservableObject {
             }
 
             // 仅在有真实手表步数/热量时按快照所属日覆盖写入，避免跨午夜错归今日或把 Apple 健康回读数据反向重复写入
-            if isLiveWatchData && snapshot.hasRealSteps && snapshot.todaySteps > 0, let stepType = HKObjectType.quantityType(forIdentifier: .stepCount) {
+            if isLiveWatchData && snapshot.hasRealSteps && snapshot.todaySteps > 0,
+               let stepType = HKObjectType.quantityType(forIdentifier: .stepCount),
+               isSharingAuthorized(for: stepType) {
                 let stepEnd = min(effectiveDayEnd, max(dayStart.addingTimeInterval(1), snapshot.stepsMeasuredAt ?? effectiveDayEnd))
                 let sid = "glacierwatch.steps.\(dayKey)"
                 quantitySamples.append(HKQuantitySample(
@@ -407,7 +484,9 @@ final class HealthKitManager: ObservableObject {
                 ))
             }
 
-            if isLiveWatchData && snapshot.hasWatchCalories && snapshot.activeCalories > 0, let energyType = HKObjectType.quantityType(forIdentifier: .activeEnergyBurned) {
+            if isLiveWatchData && snapshot.hasWatchCalories && snapshot.activeCalories > 0,
+               let energyType = HKObjectType.quantityType(forIdentifier: .activeEnergyBurned),
+               isSharingAuthorized(for: energyType) {
                 let calEnd = min(effectiveDayEnd, max(dayStart.addingTimeInterval(1), snapshot.caloriesMeasuredAt ?? effectiveDayEnd))
                 let sid = "glacierwatch.kcal.\(dayKey)"
                 quantitySamples.append(HKQuantitySample(
@@ -424,7 +503,8 @@ final class HealthKitManager: ObservableObject {
         if let night,
            (night.source == .watchOriginal || night.source == .watchRefined),
            let avgResp = night.averageRespRateOptional, avgResp >= 6, avgResp <= 45,
-           let respType = HKObjectType.quantityType(forIdentifier: .respiratoryRate) {
+           let respType = HKObjectType.quantityType(forIdentifier: .respiratoryRate),
+           isSharingAuthorized(for: respType) {
             let respDayKey = Int(Calendar.current.startOfDay(for: night.wakeTime).timeIntervalSince1970)
             let sid = "glacierwatch.resp.\(respDayKey)"
             quantitySamples.append(HKQuantitySample(
@@ -437,7 +517,8 @@ final class HealthKitManager: ObservableObject {
         }
 
         if snapshot.hasRealSpO2, snapshot.latestSpO2 >= 50 && snapshot.latestSpO2 <= 100,
-           let spo2Type = HKObjectType.quantityType(forIdentifier: .oxygenSaturation) {
+           let spo2Type = HKObjectType.quantityType(forIdentifier: .oxygenSaturation),
+           isSharingAuthorized(for: spo2Type) {
             let fraction = min(1.0, max(0.0, Double(snapshot.latestSpO2) / 100.0))
             let measuredEnd = snapshot.latestSpO2MeasuredAt ?? snapDayRange.map { min(now, $0.end) } ?? now
             let measuredStart = measuredEnd.addingTimeInterval(-60)
@@ -458,7 +539,8 @@ final class HealthKitManager: ObservableObject {
            let hrvStart = snapshot.hrvMeasurementStart,
            let hrvEnd = snapshot.hrvMeasurementEnd,
            hrvEnd > hrvStart,
-           let hrvType = HKObjectType.quantityType(forIdentifier: .heartRateVariabilitySDNN) {
+           let hrvType = HKObjectType.quantityType(forIdentifier: .heartRateVariabilitySDNN),
+           isSharingAuthorized(for: hrvType) {
             let winKey = Int(hrvStart.timeIntervalSince1970 / 60)
             let fallbackDayKey = Int(Calendar.current.startOfDay(for: hrvStart).timeIntervalSince1970)
             let sid = "glacierwatch.hrv.\(snapshot.hrvSourceFileIDHex ?? "\(fallbackDayKey)").\(winKey)"

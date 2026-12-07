@@ -211,6 +211,7 @@ enum XiaomiWearProtocol {
         )
     }
 
+    /// 注意：经 K65 v1.2.253 (`0x0013f928` / `0x001dff85`) 实证，K65 固件不支持 `(2,78)`（返回 err 1），常规电量请使用 `(2,1)` `buildBatteryQuery()`
     static func buildBasicDeviceStateQuery() -> K65CommandFrame {
         let payload = wrapCommand(type: .system, subtype: 78)
         return K65CommandFrame(
@@ -283,7 +284,7 @@ enum XiaomiWearProtocol {
     }
 
     /// 硬件马达直接脉冲测试 (`2, 59`: `System.TEST_VIBRATOR`, `f4.f41 VibratorEffect`)
-    /// 解决 BLE V1 手表固件收到 `(2,18)` 只回 ACK 不转马达的问题！
+    /// 注意：经 K65 v1.2.253 (`0x001dff85` / `0x0013f928`) 实证，K65 `System_fields` 不含 `f41` 且拒收 `(2,59)` (err 1)；K65 震动唤醒请改用 `(7,0)` 通知/来电卡片
     static func buildDirectMotorVibrationBurst() -> K65CommandFrame {
         let pulses: [(on: Bool, ms: UInt32, strength: UInt32)] = [
             (true, 450, 2),
@@ -377,6 +378,7 @@ enum XiaomiWearProtocol {
     }
 
     /// 勿扰手机同步开关 (`2, 15`: `SystemSetting.dnd_mode(f2)`)
+    /// 注意：经 K65 v1.2.253 (`0x001dff85` / `0x0013f928`) 实证，K65 不含 `f35` 且拒收 `(2,15)` (err 1)
     static func buildDNDSyncWithPhone(_ enabled: Bool) -> K65CommandFrame {
         let payload = wrapCommand(type: .system, subtype: 15) { sys in
             sys.writeMessage(field: 35) { setting in
@@ -407,10 +409,8 @@ enum XiaomiWearProtocol {
         )
     }
 
-    /// 解锁全天候亮屏震动通知 (`2, 15`: `SystemSetting.NotificationSetting`):
-    /// - `auto_screen(f1) = 1 (ON)`: 收到通知自动亮屏
-    /// - `only_lockscreen(f2) = 2 (OFF)`: 手机不锁屏挂车把骑行时也照常震动亮屏！
-    /// - `only_wear(f3) = 2 (OFF)`: 放在桌面联调或骑行颠簸未紧贴手腕时也强制亮屏震动不丢卡片！
+    /// 解锁全天候亮屏震动通知 (`2, 15`: `SystemSetting.NotificationSetting`)
+    /// 注意：经 K65 v1.2.253 (`0x001dff85` / `0x0013f928`) 实证，K65 不含 `f35` 且拒收 `(2,15)` (err 1)；K65 通知自动亮屏请使用 `(7,7)` `buildScreenOnNotifications(true)`
     static func buildUnlockWatchNotificationSettings() -> K65CommandFrame {
         let payload = wrapCommand(type: .system, subtype: 15) { sys in
             sys.writeMessage(field: 35) { miscSet in
@@ -441,15 +441,20 @@ enum XiaomiWearProtocol {
         )
     }
 
+    /// 侧键快捷功能 (`2, 32`: K65 v1.2.253 `System.f12` `0x001dff49` & `ds_get_support_down_button_list` `0x00096728` 实证对齐)
+    /// K65 原厂仅支持 `{type=2, sub_type=16}`（运动列表）与 `{type=3, sub_type=<sport_id>}`，严禁下发无效 `sub_type=1..5` 写入 NVRAM
     static func buildSideButtonShortcut(_ shortcut: SideButtonShortcut) -> K65CommandFrame {
+        let k65Type: UInt32 = 2
+        let k65SubType: UInt32 = 16 // Workout list (`0x00096728` / `0x0009bc68`)
         let payload = wrapCommand(type: .system, subtype: 32) { sys in
             sys.writeMessage(field: 12) { sc in
-                sc.writeUInt32(field: 1, value: 2)
-                sc.writeUInt32(field: 2, value: UInt32(shortcut.firmwareCode))
+                sc.writeUInt32(field: 1, value: k65Type)
+                sc.writeUInt32(field: 2, value: k65SubType)
             }
         }
+        let label = shortcut == .workout ? "运动列表" : "\(shortcut.rawValue)(K65映射运动列表)"
         return K65CommandFrame(
-            summary: "侧键快捷功能 -> \(shortcut.rawValue) (2,32)",
+            summary: "侧键快捷功能 -> \(label) (2,32 type=\(k65Type),sub=\(k65SubType))",
             firmwareSymbol: "System.SET_SHORTCUT_1",
             payload: payload
         )
@@ -516,6 +521,7 @@ enum XiaomiWearProtocol {
     }
 
     /// 发起大文件上传通道握手 (`22, 0`: `DataUpload.dataUploadRequest(f1)`, `type = 16` 为表盘)
+    /// 注意：经 K65 v1.2.253 (`0x0013ee22` / `0x0013d86c`) 实证，K65 `WearPacket` 无 `f24` 且拒收 `type>18` (err 1)，`(4,4)` 返回 `status=0` 后直接通过 `0x0055` 发送 MLL 分块即可
     static func buildDataUploadStart(type: UInt8 = 16, md5: Data, size: Int) -> K65CommandFrame {
         let payload = wrapCommand(type: .dataUpload, subtype: 0) { du in
             du.writeMessage(field: 1) { req in
@@ -829,22 +835,20 @@ enum XiaomiWearProtocol {
         )
     }
 
+    /// 映射 iOS Bundle ID 至 K65 通知类别表 (`0x001de6e8` / `0x0013df88`：NVRAM 仅存 `app_type` `0..19`，高德 iOS 为 `com.autonavi.amap` -> `19`)
     private static func mapBundleIDToXiaomiAppType(_ bundleID: String) -> UInt32 {
         switch bundleID {
-        case "com.apple.mobilephone": return 1     // CALL
-        case "com.apple.MobileSMS": return 6       // SMS
-        case "com.tencent.xin": return 2           // WECHAT
-        case "com.tencent.mqq": return 3           // QQ
-        case "com.alipay.iphoneclient": return 4   // ALIPAY
-        case "com.taobao.taobao4iphone": return 9  // TAOBAO
-        case "com.ss.iphone.ugc.Aweme": return 10  // TIKTOK
-        case "com.laiwang.DingTalk": return 11     // DINGDING
-        case "com.xunmeng.pinduoduo": return 14    // PINDUODUO
-        case "com.autonavi.minimap": return 19     // GAODEMAP
-        case "com.tencent.ww": return 27           // WEWORK
-        case "com.meituan.itakeaway": return 39    // MEITUANWM
-        case "com.360buy.jdmobile": return 44      // JD
-        default: return 5                          // OTHER
+        case "com.apple.mobilephone": return 1                           // CALL
+        case "com.apple.MobileSMS": return 6                             // SMS
+        case "com.tencent.xin": return 2                                 // WECHAT
+        case "com.tencent.mqq": return 3                                 // QQ
+        case "com.alipay.iphoneclient": return 4                         // ALIPAY
+        case "com.taobao.taobao4iphone": return 9                        // TAOBAO
+        case "com.ss.iphone.ugc.Aweme": return 10                        // TIKTOK
+        case "com.laiwang.DingTalk": return 11                           // DINGDING
+        case "com.xunmeng.pinduoduo": return 14                          // PINDUODUO
+        case "com.autonavi.amap", "com.autonavi.minimap": return 19      // GAODEMAP (K65 slot 19)
+        default: return 5                                                // OTHER (保持在 K65 NVRAM 0..19 有效范围)
         }
     }
 
@@ -859,14 +863,11 @@ enum XiaomiWearProtocol {
         )
     }
 
+    /// 请求今日健康文件清单 (`8, 1`：经 K65 v1.2.253 `0x001400dc` 实证，`Fitness_fields` 无 `f5` 且要求 `which_payload == 0`，裸帧最洁净)
     static func buildActivityFetchToday(forceFull: Bool = false) -> K65CommandFrame {
-        let payload = wrapCommand(type: .health, subtype: 1) { health in
-            health.writeMessage(field: 5) { req in
-                req.writeUInt32(field: 1, value: forceFull ? 1 : 0)
-            }
-        }
+        let payload = wrapCommand(type: .health, subtype: 1)
         return K65CommandFrame(
-            summary: "请求今日健康文件清单 (8,1)",
+            summary: forceFull ? "复查今日健康文件清单 (8,1)" : "请求今日健康文件清单 (8,1)",
             firmwareSymbol: "Fitness.GET_TODAY_IDS",
             payload: payload
         )
@@ -923,44 +924,49 @@ enum XiaomiWearProtocol {
         )
     }
 
-    static func buildHealthMonitorSync(settings: WatchSettings) -> K65CommandFrame {
+    /// 同步心率监测与预警 (`8, 11`: K65 v1.2.253 `Fitness.f8` `0x001dd6c1` & `set_hr` `0x0008f1c8` 实证对齐)
+    /// - 仅含 `f1..f6`（无 `f7..f9`）；连续监测 (`f1 == false`) 时 `f2` 经位掩码 `0x4000042a` (`0x0008f260`) 严格限定 `{1, 3, 5, 10, 30}` 分钟，`f2=0` 将返回 err 1
+    static func buildHealthMonitorSync(settings: WatchSettings, intervalMinutes: UInt32 = 10) -> K65CommandFrame {
+        let allowedIntervals: Set<UInt32> = [1, 3, 5, 10, 30]
+        let validFreq: UInt32 = settings.continuousHREnabled
+            ? (allowedIntervals.contains(intervalMinutes) ? intervalMinutes : 10)
+            : 0
+        let clampedAlert = UInt32(max(100, min(200, settings.highHeartRateAlertBPM)))
         let payload = wrapCommand(type: .health, subtype: 11) { health in
             health.writeMessage(field: 8) { hr in
                 hr.writeBool(field: 1, value: !settings.continuousHREnabled)
-                hr.writeUInt32(field: 2, value: 0)
+                hr.writeUInt32(field: 2, value: validFreq)
                 hr.writeBool(field: 3, value: settings.continuousHREnabled)
-                hr.writeUInt32(field: 4, value: UInt32(settings.highHeartRateAlertBPM))
+                hr.writeUInt32(field: 4, value: clampedAlert)
                 hr.writeMessage(field: 5) { adv in
                     adv.writeBool(field: 1, value: true)
                 }
-                hr.writeUInt32(field: 7, value: 1)
-                hr.writeMessage(field: 8) { low in
-                    low.writeBool(field: 1, value: false)
-                    low.writeUInt32(field: 2, value: 45)
-                }
-                hr.writeUInt32(field: 9, value: 1)
             }
         }
         return K65CommandFrame(
-            summary: "同步心率监测与预警 \(settings.highHeartRateAlertBPM)bpm (8,11)",
+            summary: "同步心率监测(\(settings.continuousHREnabled ? "\(validFreq)m" : "关"))与预警 \(clampedAlert)bpm (8,11)",
             firmwareSymbol: "Fitness.SET_HEART_RATE",
             payload: payload
         )
     }
 
-    static func buildSpo2MonitorSync(enabled: Bool) -> K65CommandFrame {
+    /// 同步血氧监测 (`8, 9`: K65 v1.2.253 `Fitness.f7` `0x001dd3d3` & `set_bloodoxygen` `0x0008f334` 实证对齐)
+    /// - `f1 (REQ bool)`: 必须为 `false`（非 0 返回 err 1）
+    /// - `f2 (REQ u8)`: `1` 开启 / `0` 关闭（`2` 返回 err 1）
+    /// - `f3 (OPT u8)`: `f2 == 1` 时必须为 `10` 或 `30` 分钟（否则返回 err 4）；无 `f4`
+    static func buildSpo2MonitorSync(enabled: Bool, intervalMinutes: UInt32 = 30) -> K65CommandFrame {
+        let validInterval: UInt32 = (intervalMinutes == 10) ? 10 : 30
         let payload = wrapCommand(type: .health, subtype: 9) { health in
             health.writeMessage(field: 7) { spo2 in
-                spo2.writeUInt32(field: 1, value: 1)
-                spo2.writeUInt32(field: 2, value: enabled ? 2 : 0)
-                spo2.writeMessage(field: 4) { low in
-                    low.writeBool(field: 1, value: false)
-                    low.writeUInt32(field: 2, value: 90)
+                spo2.writeBool(field: 1, value: false)
+                spo2.writeUInt32(field: 2, value: enabled ? 1 : 0)
+                if enabled {
+                    spo2.writeUInt32(field: 3, value: validInterval)
                 }
             }
         }
         return K65CommandFrame(
-            summary: "同步血氧监测 -> \(enabled ? "开启" : "关闭") (8,9)",
+            summary: "同步血氧监测 -> \(enabled ? "开启(\(validInterval)m)" : "关闭") (8,9)",
             firmwareSymbol: "Fitness.SET_SPO2",
             payload: payload
         )
@@ -990,8 +996,6 @@ enum XiaomiWearProtocol {
                 sr.writeMessage(field: 2) { hm in hm.writeUInt32(field: 1, value: 8); hm.writeUInt32(field: 2, value: 0) }
                 sr.writeMessage(field: 3) { hm in hm.writeUInt32(field: 1, value: 22); hm.writeUInt32(field: 2, value: 0) }
                 sr.writeBool(field: 4, value: false)
-                sr.writeMessage(field: 6) { hm in hm.writeUInt32(field: 1, value: 12); hm.writeUInt32(field: 2, value: 0) }
-                sr.writeMessage(field: 7) { hm in hm.writeUInt32(field: 1, value: 14); hm.writeUInt32(field: 2, value: 0) }
             }
         }
         return K65CommandFrame(
@@ -1096,11 +1100,11 @@ enum XiaomiWearProtocol {
         )
     }
 
-    // MARK: - 8. Alarms (`type = 17, field 19 = Schedule/Clock`, `wear_clock.proto`)
+    // MARK: - 8. Alarms (`type = 17, field 19 = Schedule/Clock`, K65 `v1.2.253` `0x1dcc60` nanopb 实证对齐)
 
-    /// 读取手表全部真实闹钟 (`17, 0`，带空 `f19={}` 确保 C `nanopb` `which_payload == 19`)
+    /// 读取手表全部真实闹钟 (`17, 0`：经 K65 `v1.2.253` `0x141598` 固件反汇编核实，`WearPacket.which_payload` 必须为 0，严禁附带空 `f19={}`！)
     static func buildAlarmsQuery() -> K65CommandFrame {
-        let payload = wrapCommand(type: .schedule, subtype: 0) { _ in }
+        let payload = wrapCommand(type: .schedule, subtype: 0)
         return K65CommandFrame(
             summary: "读取真表闹钟列表 (17,0)",
             firmwareSymbol: "Clock.GET_CLOCK",
@@ -1108,26 +1112,32 @@ enum XiaomiWearProtocol {
         )
     }
 
+    /// 编码 K65 `ClockData` (`0x1dcbac`：仅含 f2=Time, f3=clock_mode, f4=days, f5=enable, f6=label；不含 f7 smart)
+    /// 经 K65 v1.2.253 闹钟调度器 (`0x000588f6`) 实证：`clock_mode` `0->ONCE`, `1->DAILY`, `4->MON-FRI(0x1F)`，其余读取 `f4 days` (`bit0=周一..bit6=周日`)
+    /// 注：K65 v1.2.253 BLE `(17,0..5)` 回调槽 `[0x1007a428]` 未注册（表端闹钟为本地存储，BLE 静默无应答）；本编码保持严格协议对齐以兼容支持闹钟同步的固件
     private static func writeAlarmDetails(into details: inout ProtobufWriter, alarm: WatchAlarm) {
         let repeatMode: UInt32 = {
-            if alarm.repeatMask == 0 { return 0 }      // ONCE
-            if alarm.repeatMask == 0x7F { return 1 }   // DAILY
-            return 5                                   // WEEKLY
+            if alarm.repeatMask == 0 { return 0 }          // ONCE
+            if alarm.repeatMask == 0x7F { return 1 }       // DAILY
+            if alarm.repeatMask == 0b0011111 { return 4 }  // MON-FRI (K65 0x000588f6: 4 -> 0x1F)
+            return 5                                       // CUSTOM WEEKLY (reads f4 days)
         }()
         details.writeMessage(field: 2) { hm in
-            hm.writeUInt32(field: 1, value: UInt32(alarm.hour))
-            hm.writeUInt32(field: 2, value: UInt32(alarm.minute))
+            hm.writeUInt32(field: 1, value: UInt32(max(0, min(23, alarm.hour))))
+            hm.writeUInt32(field: 2, value: UInt32(max(0, min(59, alarm.minute))))
         }
         details.writeUInt32(field: 3, value: repeatMode)
-        if repeatMode == 5 {
-            details.writeUInt32(field: 4, value: UInt32(alarm.repeatMask))
+        if repeatMode != 0 && repeatMode != 1 {
+            details.writeUInt32(field: 4, value: UInt32(alarm.repeatMask & 0x7F))
         }
         details.writeBool(field: 5, value: alarm.isEnabled)
-        details.writeString(field: 6, value: alarm.label.isEmpty ? "闹钟" : alarm.label)
-        details.writeUInt32(field: 7, value: 2) // NORMAL
+        let trimmedLabel = alarm.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedLabel.isEmpty {
+            details.writeString(field: 6, value: trimmedLabel)
+        }
     }
 
-    /// 新建真表闹钟 (`17, 1`: `Clock.ADD_CLOCK`, `f19.f2 = createAlarm`)
+    /// 新建真表闹钟 (`17, 1`: `Clock.ADD_CLOCK`, `f19.f2 = ClockData`)
     static func buildAlarmCreate(_ alarm: WatchAlarm) -> K65CommandFrame {
         let payload = wrapCommand(type: .schedule, subtype: 1) { sched in
             sched.writeMessage(field: 2) { details in
@@ -1141,7 +1151,7 @@ enum XiaomiWearProtocol {
         )
     }
 
-    /// 修改已有真表闹钟 (`17, 2`: `Clock.UPDATE_CLOCK`, `f19.f3 = editAlarm`)
+    /// 修改已有真表闹钟 (`17, 2`: `Clock.UPDATE_CLOCK`, `f19.f3 = ClockInfo`)
     static func buildAlarmUpdate(_ alarm: WatchAlarm) -> K65CommandFrame {
         let alarmID = UInt32(max(1, alarm.firmwareIndex))
         let payload = wrapCommand(type: .schedule, subtype: 2) { sched in
@@ -1155,6 +1165,24 @@ enum XiaomiWearProtocol {
         return K65CommandFrame(
             summary: "更新手表闹钟 #\(alarmID) \(alarm.formattedTime) (17,2)",
             firmwareSymbol: "Clock.UPDATE_CLOCK",
+            payload: payload
+        )
+    }
+
+    /// 启停已有真表闹钟 (`17, 5`: K65 `v1.2.253` `0x1416b4` / `0x075f0e` 专用 `dc_enable_clock`, `f19.f3 = ClockInfo`)
+    static func buildAlarmSetEnabled(_ alarm: WatchAlarm) -> K65CommandFrame {
+        let alarmID = UInt32(max(1, alarm.firmwareIndex))
+        let payload = wrapCommand(type: .schedule, subtype: 5) { sched in
+            sched.writeMessage(field: 3) { edit in
+                edit.writeUInt32(field: 1, value: alarmID)
+                edit.writeMessage(field: 2) { details in
+                    writeAlarmDetails(into: &details, alarm: alarm)
+                }
+            }
+        }
+        return K65CommandFrame(
+            summary: "\(alarm.isEnabled ? "开启" : "关闭")手表闹钟 #\(alarmID) \(alarm.formattedTime) (17,5)",
+            firmwareSymbol: "Clock.ENABLE_CLOCK",
             payload: payload
         )
     }
@@ -1301,25 +1329,28 @@ enum XiaomiWearProtocol {
                     let repMode = details.int(3) ?? 1
                     let repFlags = details.int(4) ?? 0
                     let enabled = details.bool(5) ?? true
-                    let labelStr = details.string(6) ?? ""
+                    let labelStr = (details.string(6) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     let mask: UInt8
-                    let fallbackLabel: String
                     switch repMode {
                     case 0:
                         mask = 0
-                        fallbackLabel = "仅一次"
                     case 1:
                         mask = 0x7F
-                        fallbackLabel = "每天"
+                    case 4:
+                        // K65 v1.2.253 0x000588f6 实证：clock_mode == 4 映射 0x1F（周一至周五）
+                        mask = repFlags > 0 ? UInt8(max(0, min(127, repFlags))) : 0b0011111
+                    case 2, 3:
+                        // 兼容其他固件的法定工作日(2)/节假日(3)
+                        let defaultMask: UInt8 = (repMode == 2) ? 0b0011111 : 0b1100000
+                        mask = repFlags > 0 ? UInt8(max(0, min(127, repFlags))) : defaultMask
                     default:
                         mask = UInt8(max(0, min(127, repFlags)))
-                        fallbackLabel = mask == 0b0011111 ? "工作日" : "自定义"
                     }
                     return WatchAlarm(
                         firmwareIndex: id,
                         hour: hour,
                         minute: minute,
-                        label: labelStr.isEmpty ? fallbackLabel : labelStr,
+                        label: labelStr,
                         isEnabled: enabled,
                         repeatMask: mask
                     )
@@ -1327,7 +1358,7 @@ enum XiaomiWearProtocol {
                 return .alarmList(parsed)
             }
             return .alarmList([])
-        case (17, 1), (17, 2), (17, 4):
+        case (17, 1), (17, 2), (17, 3), (17, 4), (17, 5):
             let ackId = fields.nested(19)?.int(4)
             return .alarmActionAck(subtype: subtype, ackId: ackId, status: status)
 

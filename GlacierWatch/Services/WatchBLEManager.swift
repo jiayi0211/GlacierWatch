@@ -1,5 +1,6 @@
 import Foundation
 import CoreBluetooth
+import UIKit
 
 /// Redmi Watch 2 (`midr.watch.k65`) 完整 `XiaomiBleProtocolV1` L1 加密传输与自动握手管理器
 /// 对齐 `XiaomiCharacteristicV1.java` 与 `MiProtocolV1.swift`：
@@ -32,6 +33,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
     }
 
     @Published var isAuthenticated: Bool = false
+    @Published var isAutoReconnecting: Bool = false
     @Published var activityChannelState: ActivityChannelState = .notFound
     @Published var sessionContentionWarning: String? = nil
     @Published var watchfaceUploadProgress: Double? = nil
@@ -159,9 +161,20 @@ final class WatchBLEManager: NSObject, ObservableObject {
         maxMissingRetries: 3
     )
 
-    // 集中管理 (8,45) 1Hz 实时流的期望状态与 0053 同步暂停状态（避免一键同步或握手定时重开实时流撞包）
+    // 集中管理 (8,45) 1Hz 实时流的期望状态、0053 同步暂停状态与后台省电暂停状态（避免撞包并保护手表续航）
     private(set) var isRealtimeStreamPausedForActivitySync: Bool = false
+    private(set) var isRealtimeStreamPausedForBackground: Bool = false
     private var desiredRealtimeStreamEnabled: Bool = true
+
+    // CoreBluetooth 后台状态恢复与低功耗无感自动重连状态
+    private static let bleRestoreIdentifier = "com.glacierwatch.ble.central.k65"
+    private static let lastPeripheralUUIDKey = "glacierwatch.ble.lastPeripheralUUID"
+    private var pendingRestoredPeripherals: [CBPeripheral] = []
+    private var autoReconnectWorkItem: DispatchWorkItem?
+    private var autoReconnectBgTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var lastConnectedAt: Date?
+    private var rapidDisconnectStreak: Int = 0
+    private let maxRapidAutoReconnectStreak: Int = 3
 
     var activitySessionGeneration: UInt64 {
         sessionEpoch
@@ -171,11 +184,16 @@ final class WatchBLEManager: NSObject, ObservableObject {
         activityRxChannel.abortCurrentFrame(reason: reason)
     }
 
+    private var shouldRealtimeStreamBeActive: Bool {
+        desiredRealtimeStreamEnabled && !isRealtimeStreamPausedForActivitySync && !isRealtimeStreamPausedForBackground
+    }
+
     func requestRealtimeStreamEnabled(_ enabled: Bool) {
         desiredRealtimeStreamEnabled = enabled
         guard isAuthenticated else { return }
-        if enabled && isRealtimeStreamPausedForActivitySync {
-            onLog?(.info, "[实时流] 0053 原始健康文件同步进行中，已暂缓重新开启 (8,45) 实时流")
+        if enabled && (isRealtimeStreamPausedForActivitySync || isRealtimeStreamPausedForBackground) {
+            let reason = isRealtimeStreamPausedForActivitySync ? "0053 原始健康文件同步进行中" : "App 处于后台省电模式"
+            onLog?(.info, "[实时流] \(reason)，已暂缓重新开启 (8,45) 实时流")
             return
         }
         coalesceRealtimeCommands(enable: enabled)
@@ -190,13 +208,45 @@ final class WatchBLEManager: NSObject, ObservableObject {
             if isAuthenticated {
                 coalesceRealtimeCommands(enable: false)
             }
-        } else if desiredRealtimeStreamEnabled && isAuthenticated {
+        } else if shouldRealtimeStreamBeActive && isAuthenticated {
+            coalesceRealtimeCommands(enable: true)
+        }
+    }
+
+    func setRealtimeStreamPausedForBackground(_ paused: Bool) {
+        if paused {
+            flushPendingAutoReconnectForBackground()
+        } else if !isUserInitiatedDisconnect,
+                  rapidDisconnectStreak > maxRapidAutoReconnectStreak,
+                  centralManager.state == .poweredOn,
+                  KeychainStore.loadAuthKey() != nil,
+                  let target = activePeripheral,
+                  target.state != .connected {
+            // 回到前台自动解除连续短时断连的省电熔断，发起一次全新的低功耗连接尝试
+            rapidDisconnectStreak = 0
+            submitPendingReconnectNow(
+                for: target,
+                reason: "[自动重连] App 回到前台，解除连续短时断连熔断并重新发起低功耗连接"
+            )
+        }
+        guard isRealtimeStreamPausedForBackground != paused else { return }
+        isRealtimeStreamPausedForBackground = paused
+        if paused {
+            pendingFrames.removeAll { $0.firmwareSymbol == "Fitness.START_REALTIME" }
+            deferredEncryptedFrames.removeAll { $0.firmwareSymbol == "Fitness.START_REALTIME" }
+            if isAuthenticated && !isRealtimeStreamPausedForActivitySync {
+                onLog?(.info, "[后台省电] 暂停 (8,45) 1Hz 实时流（保持蓝牙加密与 0053 通道在线）")
+                coalesceRealtimeCommands(enable: false)
+            }
+        } else if shouldRealtimeStreamBeActive && isAuthenticated {
+            onLog?(.info, "[前台恢复] 重新开启 (8,45) 实时体征流")
             coalesceRealtimeCommands(enable: true)
         }
     }
 
     private func coalesceRealtimeCommands(enable: Bool) {
         pendingFrames.removeAll { $0.firmwareSymbol == "Fitness.START_REALTIME" || $0.firmwareSymbol == "Fitness.STOP_REALTIME" }
+        deferredEncryptedFrames.removeAll { $0.firmwareSymbol == "Fitness.START_REALTIME" || $0.firmwareSymbol == "Fitness.STOP_REALTIME" }
         sendCommand(XiaomiWearProtocol.buildRealTimeStatsEnable(enable))
     }
 
@@ -220,7 +270,14 @@ final class WatchBLEManager: NSObject, ObservableObject {
     override init() {
         super.init()
         configureRxChannels()
-        centralManager = CBCentralManager(delegate: self, queue: nil)
+        centralManager = CBCentralManager(
+            delegate: self,
+            queue: nil,
+            options: [
+                CBCentralManagerOptionRestoreIdentifierKey: Self.bleRestoreIdentifier,
+                CBCentralManagerOptionShowPowerAlertKey: true
+            ]
+        )
     }
 
     private func configureRxChannels() {
@@ -366,7 +423,13 @@ final class WatchBLEManager: NSObject, ObservableObject {
             return
         }
         isUserInitiatedDisconnect = false
+        cancelAutoReconnect()
+        isAutoReconnecting = false
+        rapidDisconnectStreak = 0
         centralManager.stopScan()
+        if let prev = activePeripheral, prev.identifier != peripheral.identifier {
+            centralManager.cancelPeripheralConnection(prev)
+        }
         activePeripheral = peripheral
         activePeripheral?.delegate = self
         connectedDeviceName = peripheral.name ?? "Redmi Watch 2"
@@ -381,6 +444,9 @@ final class WatchBLEManager: NSObject, ObservableObject {
 
     func disconnect() {
         isUserInitiatedDisconnect = true
+        cancelAutoReconnect()
+        isAutoReconnecting = false
+        rapidDisconnectStreak = 0
         if let peripheral = activePeripheral {
             centralManager.cancelPeripheralConnection(peripheral)
         }
@@ -424,7 +490,199 @@ final class WatchBLEManager: NSObject, ObservableObject {
            Date().timeIntervalSince(authedAt) >= 15.0,
            cleanRxMessagesInSession >= 3 {
             rehandshakeFailureStreak = 0
+            rapidDisconnectStreak = 0
             sessionContentionWarning = nil
+        }
+    }
+
+    private func endAutoReconnectBackgroundTask() {
+        if autoReconnectBgTaskID != .invalid {
+            let id = autoReconnectBgTaskID
+            autoReconnectBgTaskID = .invalid
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+
+    private func cancelAutoReconnect() {
+        autoReconnectWorkItem?.cancel()
+        autoReconnectWorkItem = nil
+        endAutoReconnectBackgroundTask()
+    }
+
+    private func persistLastPeripheralUUID(_ id: UUID) {
+        UserDefaults.standard.set(id.uuidString, forKey: Self.lastPeripheralUUIDKey)
+    }
+
+    private func loadLastPeripheralUUID() -> UUID? {
+        guard let raw = UserDefaults.standard.string(forKey: Self.lastPeripheralUUIDKey) else { return nil }
+        return UUID(uuidString: raw)
+    }
+
+    /// 立即向 CoreBluetooth 提交持久低功耗挂起连接（确保 iOS 挂起进程前内核始终持有待连请求）
+    private func submitPendingReconnectNow(for peripheral: CBPeripheral, reason: String) {
+        cancelAutoReconnect()
+        guard !isUserInitiatedDisconnect,
+              KeychainStore.loadAuthKey() != nil,
+              centralManager.state == .poweredOn else {
+            isAutoReconnecting = false
+            return
+        }
+        guard peripheral.state != .connected else {
+            isAutoReconnecting = false
+            return
+        }
+        activePeripheral = peripheral
+        peripheral.delegate = self
+        peripheralsByID[peripheral.identifier] = peripheral
+        isAutoReconnecting = true
+        connectionPhase = .connecting
+        onLog?(.info, reason)
+        centralManager.connect(peripheral, options: nil)
+    }
+
+    /// 进入后台或后台任务即将到期时，将仍在退避定时中且未触发熔断的自动重连立即转为 CoreBluetooth 持久 connect 请求
+    private func flushPendingAutoReconnectForBackground() {
+        guard autoReconnectWorkItem != nil,
+              rapidDisconnectStreak <= maxRapidAutoReconnectStreak,
+              let target = activePeripheral,
+              target.state != .connected else {
+            return
+        }
+        submitPendingReconnectNow(
+            for: target,
+            reason: "[自动重连] 转入后台/防挂起，立即向 CoreBluetooth 挂起持久低功耗重连"
+        )
+    }
+
+    /// 断连或启动离线时向 CoreBluetooth 挂起零轮询低功耗自动连接（支持有界退避、省电熔断与防挂起失联）
+    private func scheduleBackgroundAutoReconnect(for peripheral: CBPeripheral, isRapidFailure: Bool) {
+        guard !isUserInitiatedDisconnect,
+              KeychainStore.loadAuthKey() != nil,
+              centralManager.state == .poweredOn else {
+            isAutoReconnecting = false
+            return
+        }
+        cancelAutoReconnect()
+        activePeripheral = peripheral
+        peripheral.delegate = self
+        peripheralsByID[peripheral.identifier] = peripheral
+
+        if isRapidFailure {
+            rapidDisconnectStreak += 1
+            if rapidDisconnectStreak > maxRapidAutoReconnectStreak {
+                isAutoReconnecting = false
+                connectionPhase = .disconnected
+                onLog?(.warn, "[自动重连] 连续 \(rapidDisconnectStreak) 次短时断连/连接失败，已触发省电熔断暂停自动重连（回到前台或手动连接后恢复）")
+                return
+            }
+
+            let inBackground = isRealtimeStreamPausedForBackground
+                || (Thread.isMainThread && UIApplication.shared.applicationState == .background)
+            let delay: TimeInterval = inBackground
+                ? min(6.0, 2.0 * Double(rapidDisconnectStreak))
+                : min(30.0, 5.0 * Double(rapidDisconnectStreak))
+            isAutoReconnecting = true
+            connectionPhase = .disconnected
+            onLog?(.info, "[自动重连] \(inBackground ? "后台" : "前台")短时断连（第 \(rapidDisconnectStreak)/\(maxRapidAutoReconnectStreak) 次），将在 \(Int(delay)) 秒后挂起低功耗重连")
+
+            let targetID = peripheral.identifier
+            autoReconnectBgTaskID = UIApplication.shared.beginBackgroundTask(withName: "GlacierWatch.BLEAutoReconnectDelay") { [weak self] in
+                let finish: () -> Void = {
+                    guard let self else { return }
+                    self.flushPendingAutoReconnectForBackground()
+                    self.endAutoReconnectBackgroundTask()
+                }
+                if Thread.isMainThread {
+                    finish()
+                } else {
+                    DispatchQueue.main.async(execute: finish)
+                }
+            }
+            if inBackground && autoReconnectBgTaskID == .invalid {
+                // 极端情况下系统未分配后台缓冲任务时，仍在熔断上限内立即提交持久 connect 避免挂起失联
+                submitPendingReconnectNow(
+                    for: peripheral,
+                    reason: "[自动重连] 后台短时断连（第 \(rapidDisconnectStreak)/\(maxRapidAutoReconnectStreak) 次，无额外后台任务额度），立即挂起持久低功耗重连"
+                )
+                return
+            }
+
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                guard !self.isUserInitiatedDisconnect,
+                      self.centralManager.state == .poweredOn,
+                      self.activePeripheral?.identifier == targetID,
+                      self.rapidDisconnectStreak <= self.maxRapidAutoReconnectStreak,
+                      peripheral.state != .connected else {
+                    self.cancelAutoReconnect()
+                    return
+                }
+                self.submitPendingReconnectNow(
+                    for: peripheral,
+                    reason: "[自动重连] 已向 iOS 挂起低功耗重连（手表回范围自动恢复）"
+                )
+            }
+            autoReconnectWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        } else {
+            rapidDisconnectStreak = 0
+            submitPendingReconnectNow(
+                for: peripheral,
+                reason: "[自动重连] 手表离开范围或链路中断，已向 iOS 挂起零轮询后台自动重连"
+            )
+        }
+    }
+
+    private func attemptRestoreOrPendingReconnectOnPowerOn() {
+        let restored = pendingRestoredPeripherals
+        pendingRestoredPeripherals.removeAll()
+
+        if !restored.isEmpty {
+            let preferred = restored.first(where: { $0.state == .connected })
+                ?? restored.first(where: { $0.state == .connecting })
+                ?? restored.first
+            if let p = preferred {
+                peripheralsByID[p.identifier] = p
+                activePeripheral = p
+                p.delegate = self
+                connectedDeviceName = p.name ?? "Redmi Watch 2"
+                isUserInitiatedDisconnect = false
+                persistLastPeripheralUUID(p.identifier)
+                switch p.state {
+                case .connected:
+                    cancelAutoReconnect()
+                    isAutoReconnecting = false
+                    clearLiveChannels()
+                    discoveredServiceUUIDs.removeAll()
+                    discoveredGATTDetails.removeAll()
+                    lastConnectedAt = Date()
+                    connectionPhase = .connected
+                    onLog?(.rx, "[后台恢复] CoreBluetooth 已接管在线连接：\(connectedDeviceName)，重建特征与加密通道…")
+                    p.discoverServices(nil)
+                case .connecting:
+                    isAutoReconnecting = true
+                    connectionPhase = .connecting
+                    onLog?(.info, "[后台恢复] 已恢复挂起的后台蓝牙连接请求：\(connectedDeviceName)")
+                default:
+                    if KeychainStore.loadAuthKey() != nil {
+                        scheduleBackgroundAutoReconnect(for: p, isRapidFailure: false)
+                    }
+                }
+                return
+            }
+        }
+
+        // 常规冷启动：先从系统共享 GATT 池零断连拉起，再兜底挂起上次记住的 K65 外设
+        _ = retrieveSystemConnectedWatches(autoConnectIfKeyPresent: true)
+        if activePeripheral == nil,
+           !isUserInitiatedDisconnect,
+           KeychainStore.loadAuthKey() != nil,
+           let savedUUID = loadLastPeripheralUUID(),
+           let saved = centralManager.retrievePeripherals(withIdentifiers: [savedUUID]).first {
+            peripheralsByID[saved.identifier] = saved
+            connectedDeviceName = saved.name ?? "Redmi Watch 2"
+            onLog?(.info, "[自动重连] 发现上次绑定外设 \(connectedDeviceName)，挂起低功耗自动连接")
+            scheduleBackgroundAutoReconnect(for: saved, isRapidFailure: false)
         }
     }
 
@@ -1586,12 +1844,11 @@ final class WatchBLEManager: NSObject, ObservableObject {
             let authedEpoch = sessionEpoch
             onLog?(.rx, "[AUTH] miwear-auth 双向加密认证成功 (status=\(status ?? 1), epoch=\(authedEpoch))！正在初始化通知/表盘/电量…")
 
-            // 1) 先下发轻量级系统查询、解锁通知亮屏（含放行通用通知与高德导航类别）、真表表盘列表 (4,0)、真表闹钟 (17,0) 与勿扰状态 (2,22)
+            // 1) 先下发轻量级系统查询、通知自动亮屏 (7,7) 与放行通用通知/高德导航 (7,4)、表盘列表 (4,0)、闹钟 (17,0) 与校准时间 (2,3)
+            //    已移除 K65 v1.2.253 拒收 (err 1) 的 (2,78) 与 (2,15)！
             let initSuite: [K65CommandFrame] = [
                 XiaomiWearProtocol.buildDeviceInfoQuery(),
                 XiaomiWearProtocol.buildBatteryQuery(),
-                XiaomiWearProtocol.buildBasicDeviceStateQuery(),
-                XiaomiWearProtocol.buildUnlockWatchNotificationSettings(),
                 XiaomiWearProtocol.buildScreenOnNotifications(true),
                 XiaomiWearProtocol.buildEnableWatchAppType(0, label: "通用通知"),
                 XiaomiWearProtocol.buildEnableWatchAppType(19, label: "高德骑行导航"),
@@ -1607,11 +1864,14 @@ final class WatchBLEManager: NSObject, ObservableObject {
             }
             drainTxQueue()
 
-            // 2) 延迟 0.6s 再启动每秒推送的 (8,45) 实时步数/心率流（携带 sessionEpoch 校验）
+            // 2) 延迟 0.6s 显式对齐 (8,45)/(8,46) 实时流状态（携带 sessionEpoch 与前后台省电门控；后台恢复连接若表端仍在推送 1Hz 流，显式发送停止！）
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                 guard let self, self.isAuthenticated, self.sessionEpoch == authedEpoch else { return }
-                guard !self.isRealtimeStreamPausedForActivitySync && self.desiredRealtimeStreamEnabled else { return }
-                self.coalesceRealtimeCommands(enable: true)
+                if self.shouldRealtimeStreamBeActive {
+                    self.coalesceRealtimeCommands(enable: true)
+                } else {
+                    self.coalesceRealtimeCommands(enable: false)
+                }
             }
 
             onAuthenticated?()
@@ -1663,12 +1923,14 @@ final class WatchBLEManager: NSObject, ObservableObject {
             sendCommand(XiaomiWearProtocol.buildWatchfaceListQuery())
             onParsedEvent?(event)
 
-        case .watchfacePrepareResponse(let st, _):
-            onLog?(.rx, "[表盘 4,4] 安装准备回报 status=\(st)")
-            if st == 0, let data = pendingUploadData {
-                let md5 = XiaomiWearProtocol.md5Digest(data)
-                watchfaceUploadStatus = "手表已就绪，正在协商 0055 数据通道…"
-                sendCommand(XiaomiWearProtocol.buildDataUploadStart(type: 16, md5: md5, size: data.count))
+        case .watchfacePrepareResponse(let st, let expectedSlice):
+            onLog?(.rx, "[表盘 4,4] 安装准备回报 status=\(st) slice=\(expectedSlice.map(String.init) ?? "-")")
+            if st == 0, pendingUploadData != nil {
+                // 经 K65 v1.2.253 (0x0013ee22 / 0x0013d86c) 实证：WearPacket 无 f24 且拒收 type>18 (err 1)，
+                // (4,4) 返回 status=0 后 0x0055 MLL 通道已直接就绪（4096B 缓冲），无需发送 (22,0) 直接启动分块写入！
+                let effectiveChunk = min(2048, max(256, expectedSlice ?? 2048))
+                watchfaceUploadStatus = "手表已就绪，正在通过 0055 通道直写表盘…"
+                beginMassUploadParts(resumePosition: 0, chunkSize: effectiveChunk)
             } else if pendingUploadData != nil {
                 let reason: String = {
                     switch st {
@@ -1685,10 +1947,15 @@ final class WatchBLEManager: NSObject, ObservableObject {
 
         case .dataUploadAck(let errno, let resumePos, let chunkSize):
             onLog?(.rx, "[上传 22,0] errno=\(errno) resume=\(resumePos) chunkSize=\(chunkSize)")
-            if errno == 0 && pendingUploadData != nil {
-                beginMassUploadParts(resumePosition: resumePos, chunkSize: chunkSize)
-            } else if pendingUploadData != nil {
-                cancelWatchfaceUpload(status: "0055 通道握手被拒 (errno=\(errno))")
+            if pendingUploadData != nil && uploadTotalParts == 0 {
+                if errno == 0 {
+                    beginMassUploadParts(resumePosition: resumePos, chunkSize: chunkSize)
+                } else if errno == 1 {
+                    onLog?(.info, "[上传 22,0] 固件不支持 type=22 (errno=1)，回退 0x0055 直接分块写入")
+                    beginMassUploadParts(resumePosition: 0, chunkSize: 2048)
+                } else {
+                    cancelWatchfaceUpload(status: "0055 通道握手被拒 (errno=\(errno))")
+                }
             }
             onParsedEvent?(event)
 
@@ -1714,8 +1981,7 @@ final class WatchBLEManager: NSObject, ObservableObject {
             onParsedEvent?(event)
 
         case .alarmActionAck(let sub, let ackId, let status):
-            onLog?(.rx, "[闹钟 17,\(sub)] 写入响应 ackId=\(ackId.map(String.init) ?? "-") status=\(status.map(String.init) ?? "-")，回读真表列表")
-            sendCommand(XiaomiWearProtocol.buildAlarmsQuery())
+            onLog?(.rx, "[闹钟 17,\(sub)] 写入响应 ackId=\(ackId.map(String.init) ?? "-") status=\(status.map(String.init) ?? "-")")
             onParsedEvent?(event)
 
         case .realTimeStats(let steps, let calories, let heartRate, let standingHours, _, let isWorkout):
@@ -1850,13 +2116,42 @@ final class WatchBLEManager: NSObject, ObservableObject {
 // MARK: - CBCentralManagerDelegate
 
 extension WatchBLEManager: CBCentralManagerDelegate {
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        let restored = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral]) ?? []
+        guard !restored.isEmpty else { return }
+        // CoreBluetooth 规范要求在 willRestoreState 返回前同步绑定 delegate，防止紧随其后派发的恢复事件丢失
+        for p in restored {
+            p.delegate = self
+        }
+        let storeRestored: () -> Void = {
+            for p in restored {
+                self.peripheralsByID[p.identifier] = p
+            }
+            self.pendingRestoredPeripherals = restored
+            self.onLog?(.info, "[后台恢复] CoreBluetooth 唤醒并交回 \(restored.count) 台手表状态")
+        }
+        if Thread.isMainThread {
+            storeRestored()
+        } else {
+            DispatchQueue.main.async(execute: storeRestored)
+        }
+    }
+
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         DispatchQueue.main.async {
             self.bluetoothState = central.state
             self.onLog?(.info, "CoreBluetooth 状态: \(self.stateDescription(central.state))")
             if central.state == .poweredOn {
-                // 启动时若已有 32 位 Auth Key 且手表连在系统蓝牙，自动零断连连接并完成加密握手！
-                _ = self.retrieveSystemConnectedWatches(autoConnectIfKeyPresent: true)
+                self.attemptRestoreOrPendingReconnectOnPowerOn()
+            } else if central.state == .poweredOff || central.state == .resetting {
+                self.cancelAutoReconnect()
+                self.isAutoReconnecting = false
+                self.rapidDisconnectStreak = 0
+                if self.activePeripheral != nil {
+                    self.clearLiveChannels()
+                    self.activePeripheral = nil
+                    self.connectionPhase = .disconnected
+                }
             }
         }
     }
@@ -1919,7 +2214,23 @@ extension WatchBLEManager: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         DispatchQueue.main.async {
-            self.isUserInitiatedDisconnect = false
+            if self.isUserInitiatedDisconnect {
+                central.cancelPeripheralConnection(peripheral)
+                return
+            }
+            if let active = self.activePeripheral, active.identifier != peripheral.identifier {
+                central.cancelPeripheralConnection(peripheral)
+                return
+            }
+            guard peripheral.state == .connected else { return }
+            self.activePeripheral = peripheral
+            peripheral.delegate = self
+            self.peripheralsByID[peripheral.identifier] = peripheral
+            self.connectedDeviceName = peripheral.name ?? self.connectedDeviceName
+            self.persistLastPeripheralUUID(peripheral.identifier)
+            self.cancelAutoReconnect()
+            self.isAutoReconnecting = false
+            self.lastConnectedAt = Date()
             self.clearLiveChannels()
             self.connectionPhase = .connected
             self.discoveredServiceUUIDs.removeAll()
@@ -1931,21 +2242,36 @@ extension WatchBLEManager: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         DispatchQueue.main.async {
+            guard self.activePeripheral == nil || self.activePeripheral?.identifier == peripheral.identifier else { return }
             self.clearLiveChannels()
             self.connectionPhase = .disconnected
             self.onLog?(.warn, "连接失败: \(error?.localizedDescription ?? "未知错误")")
+            if !self.isUserInitiatedDisconnect {
+                self.scheduleBackgroundAutoReconnect(for: peripheral, isRapidFailure: true)
+            } else {
+                self.cancelAutoReconnect()
+                self.isAutoReconnecting = false
+            }
         }
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         DispatchQueue.main.async {
+            guard self.activePeripheral == nil || self.activePeripheral?.identifier == peripheral.identifier else { return }
             let unexpected = !self.isUserInitiatedDisconnect
-            self.isUserInitiatedDisconnect = false
+            let wasRapid = self.lastConnectedAt.map { Date().timeIntervalSince($0) < 5.0 } ?? false
             self.clearLiveChannels()
-            self.connectionPhase = .disconnected
             self.onLog?(.warn, "蓝牙已断开: \(error?.localizedDescription ?? "主动断开")")
             if unexpected {
+                self.connectionPhase = .disconnected
                 self.onUnexpectedDisconnect?(self.connectedDeviceName)
+                self.scheduleBackgroundAutoReconnect(for: peripheral, isRapidFailure: wasRapid)
+            } else {
+                if self.activePeripheral != nil {
+                    self.connectionPhase = .disconnected
+                }
+                self.cancelAutoReconnect()
+                self.isAutoReconnecting = false
             }
         }
     }
@@ -1966,6 +2292,7 @@ extension WatchBLEManager: CBCentralManagerDelegate {
 
 extension WatchBLEManager: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard peripheral.identifier == activePeripheral?.identifier else { return }
         if let error {
             onLog?(.warn, "发现服务出错: \(error.localizedDescription)")
             return
@@ -1984,6 +2311,7 @@ extension WatchBLEManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard peripheral.identifier == activePeripheral?.identifier else { return }
         if let error {
             onLog?(.warn, "发现特征出错 (\(shortUUID(service.uuid))): \(error.localizedDescription)")
             return
@@ -2038,27 +2366,46 @@ extension WatchBLEManager: CBPeripheralDelegate {
                 case K65UUID.miWearAuthSIG: // 0x0051
                     rxCharacteristic = char
                     registerChannel(.fe95Auth0051, char: char, on: peripheral)
+                    if char.isNotifying {
+                        rxNotifyEnabled = true
+                    }
                 case K65UUID.miWearDataSIG: // 0x0052
                     txCharacteristic = char
                     registerChannel(.fe95Data0052, char: char, on: peripheral)
+                    if char.isNotifying {
+                        txNotifyEnabled = true
+                    }
                 case K65UUID.miWearActivitySIG: // 0x0053
                     activityCharacteristic = char
                     if char.properties.contains(.notify) {
-                        activityChannelState = .subscribing
-                        peripheral.setNotifyValue(true, for: char)
-                        onLog?(.info, "正在订阅运动健康分片通道: FE95/0053…")
+                        if char.isNotifying {
+                            activityChannelState = .ready
+                            onLog?(.rx, "FE95/0053 原始健康通道已保持 Notify 就绪态（后台恢复接管）")
+                            onActivityChannelReadyChanged?(true)
+                        } else {
+                            activityChannelState = .subscribing
+                            peripheral.setNotifyValue(true, for: char)
+                            onLog?(.info, "正在订阅运动健康分片通道: FE95/0053…")
+                        }
                     } else {
                         activityChannelState = .failed("FE95/0053 缺少 Notify 属性")
                         onActivityChannelReadyChanged?(false)
                     }
                 case K65UUID.miWearUploadSIG: // 0x0055
                     uploadCharacteristic = char
-                    if char.properties.contains(.notify) {
+                    if char.properties.contains(.notify) && !char.isNotifying {
                         peripheral.setNotifyValue(true, for: char)
                     }
                 default:
                     break
                 }
+            }
+        }
+
+        // CoreBluetooth 后台恢复的已连外设其 Notify 可能原本即为 true，iOS 不会再次触发 didUpdateNotificationStateFor，需立即推进握手！
+        if service.uuid == K65UUID.xiaomiService && rxNotifyEnabled && txNotifyEnabled {
+            DispatchQueue.main.async {
+                self.scheduleAutoHandshakeIfReady(delay: 0.3)
             }
         }
     }
@@ -2108,8 +2455,12 @@ extension WatchBLEManager: CBPeripheralDelegate {
 
     private func registerChannel(_ channel: K65WriteChannel, char: CBCharacteristic, on peripheral: CBPeripheral) {
         if char.properties.contains(.notify) {
-            peripheral.setNotifyValue(true, for: char)
-            onLog?(.info, "已订阅通知通道: \(channel.shortLabel)")
+            if char.isNotifying {
+                onLog?(.info, "通知通道已保持订阅: \(channel.shortLabel)")
+            } else {
+                peripheral.setNotifyValue(true, for: char)
+                onLog?(.info, "已订阅通知通道: \(channel.shortLabel)")
+            }
         }
         if char.properties.contains(.writeWithoutResponse) || char.properties.contains(.write) {
             channelCharacteristics[channel] = char

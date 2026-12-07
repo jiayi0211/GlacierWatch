@@ -1154,14 +1154,22 @@ enum XiaomiActivityParsers {
             guard padByte == 0 else {
                 return .corrupted(fileID: fileID, offset: 7, reason: "ManualSamples v1 要求 pad == 0 (实际 0x\(String(format: "%02X", padByte)))")
             }
-            guard let marker = cursor.readU8(), marker == 0xFF else {
-                return .corrupted(fileID: fileID, offset: 8, reason: "ManualSamples v1 缺少 0xFF 魔数头")
+            // 对齐 Gadgetbridge ManualSamplesParser.decodeVersion1：兼容 0xFF 与 Redmi Watch 系列 0xE0 魔数头
+            guard let marker = cursor.readU8() else {
+                return .corrupted(fileID: fileID, offset: 8, reason: "ManualSamples v1 缺少魔数头")
             }
-            guard cursor.remaining > 0, cursor.remaining % 6 == 0 else {
+            guard marker == 0xFF || marker == 0xE0 else {
+                return .corrupted(fileID: fileID, offset: 8, reason: String(format: "ManualSamples v1 非预期魔数头 0x%02X (期望 0xFF/0xE0)", marker))
+            }
+            if cursor.remaining == 0 {
+                return .success(.manualSamples(ParsedManualSamples(fileID: fileID, samples: [], rejectedOutOfRangeCount: 0)))
+            }
+            guard cursor.remaining % 6 == 0 else {
                 return .corrupted(fileID: fileID, offset: 9, reason: "ManualSamples v1 体长度非 6 字节倍数 (\(cursor.remaining)B)")
             }
 
             var samples: [ParsedManualSample] = []
+            var rejectedCount = 0
             while cursor.remaining >= 6 {
                 let recOffset = 8 + cursor.offset
                 guard let ts = cursor.readU32LE(),
@@ -1169,19 +1177,33 @@ enum XiaomiActivityParsers {
                       let rawVal = cursor.readU8() else { break }
 
                 let kind: ParsedManualSample.Kind
+                let validRange: ClosedRange<UInt8>
                 switch rawType {
-                case 0x02: kind = .spo2
-                case 0x03: kind = .stress
+                case 0x01:
+                    kind = .heartRate
+                    validRange = 10...250
+                case 0x02:
+                    kind = .spo2
+                    validRange = 50...100
+                case 0x03:
+                    kind = .stress
+                    validRange = 1...100
                 default:
-                    return .corrupted(fileID: fileID, offset: recOffset + 4, reason: "ManualSamples v1 未知类型 0x\(String(format: "%02X", rawType))")
+                    return .unsupportedVersion(
+                        fileID: fileID,
+                        detail: String(format: "ManualSamples v1 含未知类型 0x%02X (偏移 %d)", rawType, recOffset + 4)
+                    )
                 }
 
-                guard rawVal >= 1 && rawVal <= 100 else {
-                    return .corrupted(fileID: fileID, offset: recOffset + 5, reason: "ManualSamples v1 数值越界 (\(rawVal))")
+                if rawVal == 0 {
+                    continue
+                } else if validRange.contains(rawVal) {
+                    samples.append(ParsedManualSample(timestamp: ts, kind: kind, value: Double(rawVal)))
+                } else {
+                    rejectedCount += 1
                 }
-                samples.append(ParsedManualSample(timestamp: ts, kind: kind, value: Double(rawVal)))
             }
-            return .success(.manualSamples(ParsedManualSamples(fileID: fileID, samples: samples, rejectedOutOfRangeCount: 0)))
+            return .success(.manualSamples(ParsedManualSamples(fileID: fileID, samples: samples, rejectedOutOfRangeCount: rejectedCount)))
 
         case 2:
             var samples: [ParsedManualSample] = []

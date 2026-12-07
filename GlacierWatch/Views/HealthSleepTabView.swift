@@ -24,7 +24,25 @@ struct HealthSleepTabView: View {
                                 .font(.caption)
                                 .foregroundColor(app.activityTransfer.phase.isRunning ? GlacierTheme.opticalBlue : .secondary)
                                 .lineLimit(1)
-                            Spacer()
+                                .truncationMode(.tail)
+                            Spacer(minLength: 6)
+                            if app.hasPendingHealthKitUpload {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "lock.fill")
+                                        .font(.system(size: 9, weight: .semibold))
+                                    Text("待解锁补传健康")
+                                        .font(.caption2.weight(.medium))
+                                        .lineLimit(1)
+                                }
+                                .foregroundColor(GlacierTheme.opticalBlue)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule()
+                                        .fill(GlacierTheme.opticalBlue.opacity(0.10))
+                                )
+                                .fixedSize(horizontal: true, vertical: false)
+                            }
                         }
 
                         if let contention = app.ble.sessionContentionWarning {
@@ -154,6 +172,10 @@ struct HealthSleepTabView: View {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(GlacierTheme.opticalBlue.opacity(0.08))
                 )
+            }
+
+            if let corrupted = app.refinedWatchReport?.corruptedFileDetails, !corrupted.isEmpty {
+                corruptedFileDiagnosticsBox(corrupted)
             }
 
             HStack(spacing: 10) {
@@ -559,6 +581,32 @@ struct HealthSleepTabView: View {
         let bb = app.bodyBattery
         let rec = app.recoveryStrain
         let strainNorm = min(1.0, max(0.0, rec.currentStrain / 21.0))
+        let hasBodyBatteryData = app.dailySnapshot.hasAnyRealHealthMetric || app.activeSleepNight?.hasSleepEvidence == true
+        let hasRecoverySignal = app.activeSleepNight?.hasSleepEvidence == true || s.hrvSDNNMs > 0 || app.dailySnapshot.restingHeartRate > 0
+        let hrvDeltaLabel: String
+        let hrvDeltaColor: Color
+        if s.hrvSDNNMs > 0, let baseHRV = app.dailySnapshot.baselineHRVMs, baseHRV > 0 {
+            hrvDeltaLabel = s.hrvBaselineDeltaPercent >= 0 ? "+\(s.hrvBaselineDeltaPercent)% 较手表基线" : "\(s.hrvBaselineDeltaPercent)% 较手表基线"
+            hrvDeltaColor = s.hrvBaselineDeltaPercent >= -5 ? GlacierTheme.mint : .orange
+        } else if s.hrvSDNNMs > 0 {
+            hrvDeltaLabel = "手表基线累积中"
+            hrvDeltaColor = .secondary
+        } else {
+            hrvDeltaLabel = "待同步 RR"
+            hrvDeltaColor = .secondary
+        }
+        let hrvBandOffsets: [CGFloat]
+        if app.dailySnapshot.hasRealWatchHRV && s.hrvSDNNMs > 0 {
+            if let baseHRV = app.dailySnapshot.baselineHRVMs, baseHRV > 0 {
+                let rel = (s.hrvSDNNMs - baseHRV) / baseHRV
+                let clamped = CGFloat(max(-0.85, min(0.85, -rel * 2.2)))
+                hrvBandOffsets = [clamped]
+            } else {
+                hrvBandOffsets = [0.0]
+            }
+        } else {
+            hrvBandOffsets = []
+        }
 
         return VStack(spacing: 13) {
             // 2.1 Body Battery Energy Telemetry Curve
@@ -573,7 +621,7 @@ struct HealthSleepTabView: View {
                 }
 
                 HStack(alignment: .firstTextBaseline) {
-                    Text("\(bb.currentLevel)")
+                    Text(hasBodyBatteryData ? "\(bb.currentLevel)" : "--")
                         .font(.system(size: 40, weight: .light))
                         .monospacedDigit()
                     Text("/ 100")
@@ -582,9 +630,9 @@ struct HealthSleepTabView: View {
                         .foregroundColor(.secondary)
                     Spacer()
                     HStack(spacing: 14) {
-                        deltaStat(label: "充电", value: "+\(bb.chargedPoints)", tint: GlacierTheme.mint)
-                        deltaStat(label: "消耗", value: "-\(bb.drainedPoints)", tint: .primary)
-                        deltaStat(label: "晨峰", value: "\(bb.morningPeak)", tint: .primary)
+                        deltaStat(label: "充电", value: hasBodyBatteryData ? "+\(bb.chargedPoints)" : "--", tint: hasBodyBatteryData ? GlacierTheme.mint : .secondary)
+                        deltaStat(label: "消耗", value: hasBodyBatteryData ? "-\(bb.drainedPoints)" : "--", tint: hasBodyBatteryData ? .primary : .secondary)
+                        deltaStat(label: "晨峰", value: hasBodyBatteryData ? "\(bb.morningPeak)" : "--", tint: hasBodyBatteryData ? .primary : .secondary)
                     }
                 }
 
@@ -612,23 +660,23 @@ struct HealthSleepTabView: View {
             VStack(alignment: .leading, spacing: 13) {
                 HStack(alignment: .center, spacing: 16) {
                     DampedTickDialView(
-                        progress: Double(rec.recoveryPercent) / 100.0,
-                        valueText: "\(rec.recoveryPercent)%",
+                        progress: hasRecoverySignal ? Double(rec.recoveryPercent) / 100.0 : 0.0,
+                        valueText: hasRecoverySignal ? "\(rec.recoveryPercent)%" : "--",
                         labelText: "RECOVERY",
                         accent: GlacierTheme.opticalBlue,
                         size: 112
                     )
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(rec.zone.shortLabel)
+                        Text(hasRecoverySignal ? rec.zone.shortLabel : "等待体征")
                             .font(.headline.weight(.semibold))
                         Text(rec.coachAdvice)
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-                        Text("建议负荷 \(String(format: "%.1f", rec.targetStrainLow))–\(String(format: "%.1f", rec.targetStrainHigh))")
+                        Text(hasRecoverySignal ? "建议负荷 \(String(format: "%.1f", rec.targetStrainLow))–\(String(format: "%.1f", rec.targetStrainHigh))" : "建议负荷 --")
                             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                            .foregroundColor(GlacierTheme.opticalBlue)
+                            .foregroundColor(hasRecoverySignal ? GlacierTheme.opticalBlue : .secondary)
                     }
                 }
 
@@ -636,7 +684,7 @@ struct HealthSleepTabView: View {
                     normalizedPosition: strainNorm,
                     readoutText: String(format: "STRAIN %.1f / 21.0", rec.currentStrain),
                     leftTickLabel: "0.0 休整",
-                    centerTickLabel: String(format: "%.1f–%.1f 目标", rec.targetStrainLow, rec.targetStrainHigh),
+                    centerTickLabel: hasRecoverySignal ? String(format: "%.1f–%.1f 目标", rec.targetStrainLow, rec.targetStrainHigh) : "-- 目标",
                     rightTickLabel: "21.0 极限",
                     accent: GlacierTheme.opticalBlue
                 )
@@ -649,9 +697,9 @@ struct HealthSleepTabView: View {
                     Text("心率变异性 HRV")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text(s.hrvBaselineDeltaPercent >= 0 ? "+\(s.hrvBaselineDeltaPercent)% 较基线" : "\(s.hrvBaselineDeltaPercent)% 较基线")
+                    Text(hrvDeltaLabel)
                         .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                        .foregroundColor(GlacierTheme.mint)
+                        .foregroundColor(hrvDeltaColor)
                 }
 
                 HStack(alignment: .firstTextBaseline) {
@@ -681,7 +729,7 @@ struct HealthSleepTabView: View {
                 }
 
                 VitalsNormalBandView(
-                    dotOffsets: [0.3, 0.1, 0.4, -0.1, -0.3, -0.45],
+                    dotOffsets: hrvBandOffsets,
                     dotColor: GlacierTheme.opticalBlue,
                     height: 58
                 )
@@ -699,14 +747,20 @@ struct HealthSleepTabView: View {
                         .foregroundColor(.secondary)
                 }
 
-                RangeCapsulesChartView(
-                    buckets: s.allDayBuckets,
-                    minDomain: 12,
-                    maxDomain: 68,
-                    colorProvider: { v in v >= 55 ? GlacierTheme.coral : (v >= 38 ? GlacierTheme.opticalBlue : GlacierTheme.opticalCyan) },
-                    axisStart: "00:00",
-                    axisEnd: "23:59"
-                )
+                if !s.allDayBuckets.isEmpty {
+                    RangeCapsulesChartView(
+                        buckets: s.allDayBuckets,
+                        minDomain: 12,
+                        maxDomain: 68,
+                        colorProvider: { v in v >= 55 ? GlacierTheme.coral : (v >= 38 ? GlacierTheme.opticalBlue : GlacierTheme.opticalCyan) },
+                        axisStart: "00:00",
+                        axisEnd: "23:59"
+                    )
+                } else {
+                    Text("本次同步暂未包含全天压力波动记录")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
 
                 Divider().opacity(0.45)
 
@@ -743,9 +797,11 @@ struct HealthSleepTabView: View {
         let matrix = build28DayIntensities(from: load)
         let normACWR = min(1.0, max(0.0, (load.acwrRatio - 0.60) / 1.00))
 
-        // Map 5 real anomaly checks into optical radar coordinates (healthy ~0.78–0.92, outlier dips to ~0.36)
+        // Map 5 real anomaly checks into optical radar coordinates (healthy ~0.78–0.92, outlier dips to ~0.36, unmeasured at 0.25)
+        let measuredCount = radar.checks.filter { $0.currentText != "--" }.count
         let radarLabels = radar.checks.prefix(5).map { shortAxisLabel($0.name) }
         let radarValues = radar.checks.prefix(5).enumerated().map { idx, item -> Double in
+            if item.currentText == "--" { return 0.25 }
             if item.isOutlier { return 0.36 }
             let nominal: [Double] = [0.86, 0.90, 0.84, 0.92, 0.82]
             return nominal[idx % nominal.count]
@@ -759,7 +815,7 @@ struct HealthSleepTabView: View {
                     Text("28 日训练负荷")
                         .font(.subheadline.weight(.semibold))
                     Spacer()
-                    Text("7日 \(Int(load.acute7DayLoad)) · 基线 \(Int(load.chronic28DayBaseline))")
+                    Text(load.chronic28DayBaseline > 0 ? "7日 \(Int(load.acute7DayLoad.rounded())) · 基线 \(Int(load.chronic28DayBaseline.rounded()))" : "待同步手表负荷")
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundColor(.secondary)
                 }
@@ -768,7 +824,7 @@ struct HealthSleepTabView: View {
 
                 VernierRulerScaleView(
                     normalizedPosition: normACWR,
-                    readoutText: String(format: "ACWR %.2f · %@", load.acwrRatio, load.statusLabel),
+                    readoutText: load.acwrRatio > 0 ? String(format: "ACWR %.2f · %@", load.acwrRatio, load.statusLabel) : load.statusLabel,
                     leftTickLabel: "0.60 减量",
                     centerTickLabel: "1.00 最佳区",
                     rightTickLabel: "1.60 过载",
@@ -789,9 +845,9 @@ struct HealthSleepTabView: View {
                     Spacer()
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(radar.flaggedCount == 0 ? GlacierTheme.mint : GlacierTheme.heartRed)
+                            .fill(measuredCount == 0 ? Color.secondary : (radar.flaggedCount == 0 ? GlacierTheme.mint : GlacierTheme.heartRed))
                             .frame(width: 5.5, height: 5.5)
-                        Text(radar.flaggedCount == 0 ? "5/5 正常" : "\(radar.flaggedCount) 项偏离")
+                        Text(measuredCount == 0 ? "待同步" : (radar.flaggedCount == 0 ? "\(measuredCount)/5 正常" : "\(radar.flaggedCount) 项偏离"))
                             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                             .foregroundColor(.secondary)
                     }
@@ -811,12 +867,12 @@ struct HealthSleepTabView: View {
                     ForEach(radar.checks) { item in
                         HStack(spacing: 9) {
                             Circle()
-                                .fill(item.isOutlier ? GlacierTheme.heartRed : GlacierTheme.mint)
+                                .fill(item.currentText == "--" ? Color.secondary.opacity(0.45) : (item.isOutlier ? GlacierTheme.heartRed : GlacierTheme.mint))
                                 .frame(width: 6, height: 6)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(item.name)
                                     .font(.footnote.weight(.medium))
-                                Text("基线 \(item.baselineText)")
+                                Text(baselineCaption(for: item, snapshot: snap))
                                     .font(.caption2)
                                     .monospacedDigit()
                                     .foregroundColor(.secondary)
@@ -883,9 +939,9 @@ struct HealthSleepTabView: View {
                 )
                 Divider().opacity(0.40)
                 vitalSpecRow(
-                    title: "最近运动 · \(snap.latestWorkout.title)",
-                    sub: "\(snap.todaySteps) 步 · \(snap.activeCalories) kcal · 站立 \(snap.standHours)/\(snap.standGoal) 小时",
-                    value: "\(snap.latestWorkout.distanceKmText) km"
+                    title: snap.hasRealWorkout ? "最近运动 · \(snap.latestWorkout.title)" : "今日活动与运动",
+                    sub: "\(snap.hasRealSteps ? String(snap.todaySteps) : "--") 步 · \(snap.hasWatchCalories || snap.activeCalories > 0 ? String(snap.activeCalories) : "--") kcal · 站立 \(snap.hasWatchStandHours || snap.standHours > 0 ? String(snap.standHours) : "--")/\(snap.standGoal) 小时",
+                    value: snap.hasRealWorkout ? "\(snap.latestWorkout.distanceKmText) km" : (snap.hasRealDistance ? String(format: "%.1f km", snap.distanceKm) : "--")
                 )
             }
             .glacierCard(cornerRadius: 22, padding: 16)
@@ -942,6 +998,52 @@ struct HealthSleepTabView: View {
         }
     }
 
+    private func corruptedFileDiagnosticsBox(_ corrupted: [String]) -> some View {
+        let previewItems = Array(corrupted.prefix(3))
+        let extraCount = max(0, corrupted.count - previewItems.count)
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundColor(.orange)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("0053 解析异常诊断（\(corrupted.count) 份）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.orange)
+                ForEach(Array(previewItems.enumerated()), id: \.offset) { _, detail in
+                    Text(detail)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if extraCount > 0 {
+                    Text("…另 \(extraCount) 份异常")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.orange.opacity(0.10))
+        )
+    }
+
+    private func baselineCaption(for item: VitalBaselineCheck, snapshot: DailyHealthSnapshot) -> String {
+        switch item.id {
+        case "rhr":
+            return snapshot.baselineRestingHR != nil ? "手表28日基线 \(item.baselineText)" : "参考范围 \(item.baselineText)"
+        case "hrv":
+            return snapshot.baselineHRVMs != nil ? "手表28日基线 \(item.baselineText)" : "参考范围 \(item.baselineText)"
+        default:
+            return "基线 \(item.baselineText)"
+        }
+    }
+
     private func shortAxisLabel(_ raw: String) -> String {
         if raw.contains("心率") { return "静息心率" }
         if raw.contains("HRV") { return "HRV" }
@@ -952,15 +1054,27 @@ struct HealthSleepTabView: View {
     }
 
     private func build28DayIntensities(from load: TrainingLoadSummary) -> [Double] {
-        let baseline = max(120.0, load.chronic28DayBaseline)
+        let hasAny7 = load.daily7Loads.contains(where: { $0 > 0 })
+        guard hasAny7 || load.chronic28DayBaseline > 0 else {
+            return Array(repeating: 0.0, count: 28)
+        }
+        let baseline = max(15.0, load.chronic28DayBaseline)
         let peakRef = max(baseline * 1.45, (load.daily7Loads.max() ?? baseline) * 1.08)
-        let recent = load.daily7Loads.map { min(1.0, max(0.08, $0 / peakRef)) }
-        let baseNorm = min(0.85, max(0.18, baseline / peakRef))
+        let recent = load.daily7Loads.map { value -> Double in
+            guard value > 0 else { return 0.0 }
+            return min(1.0, max(0.18, value / peakRef))
+        }
+        let tail7 = recent.count >= 7
+            ? Array(recent.suffix(7))
+            : (Array(repeating: 0.0, count: max(0, 7 - recent.count)) + recent)
+        guard app.dailySnapshot.realChronic28Load != nil else {
+            return Array(repeating: 0.0, count: 21) + tail7
+        }
+        let baseNorm = min(0.82, max(0.18, baseline / peakRef))
         let pattern: [Double] = [0.72, 0.94, 0.85, 0.48, 1.04, 0.90, 0.58,
                                  0.80, 0.96, 0.62, 0.88, 1.08, 0.76, 0.45,
                                  0.84, 0.92, 0.70, 0.98, 1.02, 0.66, 0.82]
-        let prior21 = pattern.map { min(1.0, max(0.08, baseNorm * $0)) }
-        let tail7 = recent.count >= 7 ? Array(recent.suffix(7)) : (Array(repeating: baseNorm, count: max(0, 7 - recent.count)) + recent)
+        let prior21 = pattern.map { min(1.0, max(0.12, baseNorm * $0)) }
         return prior21 + tail7
     }
 }

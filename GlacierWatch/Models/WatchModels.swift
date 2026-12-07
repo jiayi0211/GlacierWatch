@@ -320,6 +320,54 @@ struct WatchAlarm: Identifiable, Codable, Equatable {
     var formattedTime: String {
         String(format: "%02d:%02d", hour, minute)
     }
+
+    struct WeekdaySpec: Identifiable, Equatable {
+        let bit: Int
+        let shortName: String
+        let fullName: String
+
+        var id: Int { bit }
+    }
+
+    /// K65 `ClockData.days` 位序（对齐 `XiaomiWearProtocol.swift`）：bit 0=周一 .. bit 4=周五（0b0011111 工作日），bit 5=周六，bit 6=周日（0b1100000 周末）
+    static let weekdayBitSpecs: [WeekdaySpec] = [
+        WeekdaySpec(bit: 0, shortName: "一", fullName: "周一"),
+        WeekdaySpec(bit: 1, shortName: "二", fullName: "周二"),
+        WeekdaySpec(bit: 2, shortName: "三", fullName: "周三"),
+        WeekdaySpec(bit: 3, shortName: "四", fullName: "周四"),
+        WeekdaySpec(bit: 4, shortName: "五", fullName: "周五"),
+        WeekdaySpec(bit: 5, shortName: "六", fullName: "周六"),
+        WeekdaySpec(bit: 6, shortName: "日", fullName: "周日")
+    ]
+
+    static func repeatSummary(for repeatMask: UInt8) -> String {
+        let mask = repeatMask & 0x7F
+        switch mask {
+        case 0:
+            return "仅一次"
+        case 0x7F:
+            return "每天"
+        case 0b0011111:
+            return "工作日"
+        case 0b1100000:
+            return "周末"
+        default:
+            var selected: [String] = []
+            for spec in weekdayBitSpecs {
+                if (mask & UInt8(1 << spec.bit)) != 0 {
+                    selected.append(spec.shortName)
+                }
+            }
+            if selected.isEmpty {
+                return "仅一次"
+            }
+            return "周" + selected.joined(separator: "、")
+        }
+    }
+
+    var repeatSummaryText: String {
+        WatchAlarm.repeatSummary(for: repeatMask)
+    }
 }
 
 struct WatchSettings: Codable, Equatable {

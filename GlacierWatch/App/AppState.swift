@@ -12,10 +12,8 @@ final class AppState: ObservableObject {
 
     @Published var selectedWatchFace: WatchFaceStyle = .glacier { didSet { persistWatchFace() } }
     @Published var settings: WatchSettings = WatchSettings() { didSet { persistSettings() } }
-    @Published var alarms: [WatchAlarm] = [
-        WatchAlarm(firmwareIndex: 1, hour: 7, minute: 0, label: "工作日", isEnabled: true),
-        WatchAlarm(firmwareIndex: 2, hour: 8, minute: 30, label: "周末", isEnabled: false)
-    ] { didSet { persistAlarms() } }
+    /// 真实手表闹钟列表（不再预填虚假默认闹钟，连表自动经 (17,0) 拉取对齐）
+    @Published var alarms: [WatchAlarm] = [] { didSet { persistAlarms() } }
 
     @Published var appNotificationRules: [NotificationAppRule] = NotificationAppRule.k65DefaultRules {
         didSet { persistAppRules() }
@@ -32,7 +30,28 @@ final class AppState: ObservableObject {
 
     @Published var isSyncingBLE: Bool = false
     @Published var isSyncingHealthKit: Bool = false
+    @Published var hasPendingHealthKitUpload: Bool = false
+    @Published private(set) var isAlarmMutationPending: Bool = false
+    @Published private var hasConfirmedWatchAlarms: Bool = false
+    @Published private var alarmSyncTimedOutSessionEpoch: UInt64? = nil
     @Published var isFindingWatch: Bool = false
+
+    /// 经 K65 v1.2.253 固件反汇编实证 (`0x00135284` / `[0x1007a428]`)：未注册 BLE `(17,0..5)` 回调槽；
+    /// 仅当手表尚未返回任何真实 `(17,x)` 应答且当前固件为 `1.2.253` 或当前会话 `(17,x)` 请求无响应超时时为 `true`
+    var isAlarmBLESyncUnsupportedOnFirmware: Bool {
+        guard !hasConfirmedWatchAlarms else { return false }
+        if let rawFW = ble.hardwareInfo.firmwareVersion {
+            let normalized = rawFW.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normalized == "1.2.253" || normalized == "v1.2.253" {
+                return true
+            }
+        }
+        if let timedOutEpoch = alarmSyncTimedOutSessionEpoch,
+           timedOutEpoch == ble.activitySessionGeneration {
+            return true
+        }
+        return false
+    }
     @Published var healthDataSource: HealthDataSource = .emptyWaitingSync
     @Published var sleepSyncStatus: SleepSyncStatus = .idle
     /// 独立记录最近一次 0053 传输失败/中止原因（绝不因离线重算或跨午夜自动重算被抹除！）
@@ -89,6 +108,83 @@ final class AppState: ObservableObject {
     private var cacheFlushScheduled: Bool = false
     private var activeNavCardID: UInt32 = 9527
     private var pendingWatchfaceSwitchIndex: Int? = nil
+    private enum PendingAlarmOperation {
+        case query
+        case add(WatchAlarm)
+        case update(WatchAlarm)
+        case toggle(WatchAlarm)
+        case delete(WatchAlarm)
+    }
+
+    private struct PendingAlarmRequest {
+        let expectedSubtype: Int
+        let expectedAlarmID: Int?
+        let operation: PendingAlarmOperation
+        let sessionEpoch: UInt64
+
+        var isQuery: Bool {
+            if case .query = operation { return true }
+            return false
+        }
+    }
+
+    private struct PendingHealthKitUploadPayload: Codable {
+        let dayKey: String
+        let snapshot: DailyHealthSnapshot
+        let watchNights: [SleepNightSummary]
+        let isLiveWatchData: Bool
+        let queuedAt: Date
+        var generation: UInt64
+        var syncVersion: Int
+
+        enum CodingKeys: String, CodingKey {
+            case dayKey, snapshot, watchNights, isLiveWatchData, queuedAt, generation, syncVersion
+        }
+
+        init(
+            dayKey: String,
+            snapshot: DailyHealthSnapshot,
+            watchNights: [SleepNightSummary],
+            isLiveWatchData: Bool,
+            queuedAt: Date,
+            generation: UInt64,
+            syncVersion: Int
+        ) {
+            self.dayKey = dayKey
+            self.snapshot = snapshot
+            self.watchNights = watchNights
+            self.isLiveWatchData = isLiveWatchData
+            self.queuedAt = queuedAt
+            self.generation = generation
+            self.syncVersion = syncVersion
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            dayKey = try c.decode(String.self, forKey: .dayKey)
+            snapshot = try c.decode(DailyHealthSnapshot.self, forKey: .snapshot)
+            watchNights = try c.decode([SleepNightSummary].self, forKey: .watchNights)
+            isLiveWatchData = try c.decode(Bool.self, forKey: .isLiveWatchData)
+            queuedAt = try c.decode(Date.self, forKey: .queuedAt)
+            generation = try c.decode(UInt64.self, forKey: .generation)
+            syncVersion = try c.decodeIfPresent(Int.self, forKey: .syncVersion) ?? max(1, Int(queuedAt.timeIntervalSince1970))
+        }
+    }
+
+    private var lastSuccessful0053SyncAt: Date? = nil
+    private var lastQuietSyncAttemptAt: Date? = nil
+    private var healthKitUploadRequestedGeneration: UInt64 = 0
+    private var healthKitUploadCompletedGeneration: UInt64 = 0
+    private var lastAssignedHealthKitSyncVersion: Int = 0
+    private var lastUploadedSleepSyncVersionByKey: [String: Int] = [:]
+    private var pendingHealthKitUploadQueue: [PendingHealthKitUploadPayload] = []
+    #if !FREE_SIGN_NO_HEALTHKIT
+    private var pendingUnlockDrainRequested: Bool = false
+    private var pendingHealthKitQueueLoadDeferred: Bool = false
+    #endif
+    private var pendingAlarmRequest: PendingAlarmRequest? = nil
+    private var alarmAckTimeoutTask: Task<Void, Never>? = nil
+    private var ambiguousAlarmWriteSessionEpoch: UInt64? = nil
 
     private static let shortTimeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -103,6 +199,10 @@ final class AppState: ObservableObject {
         static let appRules = "glacierwatch.appRules"
         static let stageMapping = "glacierwatch.stageMapping"
         static let appearance = "glacierwatch.appearance"
+        static let pendingHKUpload = "glacierwatch.hk.pendingUpload"
+        static let uploadedSleepSyncVersions = "glacierwatch.hk.uploadedSleepSyncVersions"
+        static let last0053SyncAt = "glacierwatch.ble.last0053SyncAt"
+        static let alarmsSyncedFromWatch = "glacierwatch.alarms.syncedFromWatch"
     }
 
     init() {
@@ -135,7 +235,6 @@ final class AppState: ObservableObject {
                 title: "\(direction.arrowEmoji) \(headline)",
                 body: detail
             ))
-            frames.append(XiaomiWearProtocol.buildNavigationMotorPulse())
             self.ble.enqueueCommands(frames)
             return self.ble.connectionPhase.isLiveConnected || KeychainStore.loadAuthKey() != nil
         }
@@ -224,18 +323,102 @@ final class AppState: ObservableObject {
 
         ble.onCommandDeliveryFailed = { [weak self] cmd, reason in
             Task { @MainActor in
-                self?.appendLog(.warn, "[BLE投递失败] \(cmd.summary)：\(reason)")
+                guard let self else { return }
+                self.appendLog(.warn, "[BLE投递失败] \(cmd.summary)：\(reason)")
+                if cmd.firmwareSymbol.hasPrefix("Clock."), let req = self.pendingAlarmRequest {
+                    let failedSymbolMatches: Bool = {
+                        switch req.expectedSubtype {
+                        case 0: return cmd.firmwareSymbol == "Clock.GET_CLOCK"
+                        case 1: return cmd.firmwareSymbol == "Clock.ADD_CLOCK"
+                        case 2: return cmd.firmwareSymbol == "Clock.UPDATE_CLOCK"
+                        case 4: return cmd.firmwareSymbol == "Clock.DELETE_CLOCK"
+                        case 5: return cmd.firmwareSymbol == "Clock.ENABLE_CLOCK"
+                        default: return false
+                        }
+                    }()
+                    if failedSymbolMatches {
+                        if !req.isQuery {
+                            self.ambiguousAlarmWriteSessionEpoch = req.sessionEpoch
+                            if self.hasConfirmedWatchAlarms {
+                                self.ble.sendCommand(XiaomiWearProtocol.buildAlarmsQuery())
+                            }
+                        }
+                        self.cancelPendingAlarmRequest()
+                        self.showToast(
+                            req.isQuery
+                                ? "手表闹钟查询未送达，请重试"
+                                : "上次闹钟写入超时或未送达，为防延迟应答串扰，请重新连接手表后再修改闹钟",
+                            icon: "exclamationmark.triangle.fill"
+                        )
+                    }
+                }
             }
         }
 
-        // P0-2 修复：监听跨午夜时间变更与 App 回到前台，立即滚动清零自然日累计指标
+        ble.$connectionPhase
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] phase in
+                guard let self else { return }
+                if !phase.isEncryptedReady && self.pendingAlarmRequest != nil {
+                    self.cancelPendingAlarmRequest()
+                }
+                if phase == .disconnected || phase == .demoPreview {
+                    self.hasConfirmedWatchAlarms = false
+                    self.alarmSyncTimedOutSessionEpoch = nil
+                    self.ambiguousAlarmWriteSessionEpoch = nil
+                }
+            }
+            .store(in: &cancellables)
+
+        // P0-2 修复：监听跨午夜、前后台切换与锁屏解锁事件——后台省电停 1Hz 实时流，前台无感补拉 0053，解锁自动补传 Apple 健康！
+        // 冷后台唤醒（如 CoreBluetooth 后台恢复）不会收到 didEnterBackgroundNotification，初始化时直接同步后台省电态
+        if UIApplication.shared.applicationState == .background {
+            ble.setRealtimeStreamPausedForBackground(true)
+        }
         NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.handleDayBoundaryCheck() }
             .store(in: &cancellables)
         NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.handleDayBoundaryCheck() }
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.handleDayBoundaryCheck()
+                self.ble.setRealtimeStreamPausedForBackground(false)
+                self.healthKit.refreshWriteAuthorizationStatus()
+                Task { @MainActor [weak self] in
+                    await self?.handleAppBecameForeground()
+                }
+            }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.ble.setRealtimeStreamPausedForBackground(false)
+                self.healthKit.refreshWriteAuthorizationStatus()
+                Task { @MainActor [weak self] in
+                    await self?.flushPendingHealthKitUploadIfNeeded()
+                }
+            }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.healthKit.refreshWriteAuthorizationStatus()
+                Task { @MainActor [weak self] in
+                    await self?.flushPendingHealthKitUploadIfNeeded()
+                }
+            }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.flushPendingHealthCacheNow()
+                self.ble.setRealtimeStreamPausedForBackground(true)
+            }
             .store(in: &cancellables)
         NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
             .receive(on: DispatchQueue.main)
@@ -426,14 +609,91 @@ final class AppState: ObservableObject {
             }
 
         case .alarmList(let watchAlarms):
+            hasConfirmedWatchAlarms = true
+            alarmSyncTimedOutSessionEpoch = nil
+            let wasQueryPending = (pendingAlarmRequest?.isQuery == true)
+            if wasQueryPending {
+                cancelPendingAlarmRequest()
+            }
+            UserDefaults.standard.set(true, forKey: DefaultsKey.alarmsSyncedFromWatch)
             self.alarms = watchAlarms
             appendLog(.rx, "已同步真表闹钟列表（共 \(watchAlarms.count) 个）")
+            if wasQueryPending {
+                showToast("已同步手表闹钟（共 \(watchAlarms.count) 个）", icon: "alarm.fill")
+            }
 
-        case .alarmActionAck(let subtype, _, let status):
-            if let st = status, st != 0 {
-                showToast("手表闹钟写入返回错误 (code=\(st))", icon: "exclamationmark.triangle.fill")
-            } else if subtype == 1 {
-                showToast("新闹钟已写入 Redmi Watch 2", icon: "alarm.fill")
+        case .alarmActionAck(let subtype, let ackId, let status):
+            let currentEpoch = ble.activitySessionGeneration
+            let pending = pendingAlarmRequest
+            let isMatchedPending: Bool = {
+                guard let req = pending,
+                      !req.isQuery,
+                      req.sessionEpoch == currentEpoch,
+                      req.expectedSubtype == subtype else { return false }
+                if let expectedID = req.expectedAlarmID, expectedID > 0,
+                   let returnedID = ackId, returnedID > 0,
+                   returnedID != expectedID {
+                    return false
+                }
+                return true
+            }()
+
+            if isMatchedPending, let req = pending {
+                cancelPendingAlarmRequest()
+                if let st = status, st != 0 {
+                    showToast("手表闹钟写入返回错误 (code=\(st))", icon: "exclamationmark.triangle.fill")
+                    ble.sendCommand(XiaomiWearProtocol.buildAlarmsQuery())
+                } else {
+                    hasConfirmedWatchAlarms = true
+                    alarmSyncTimedOutSessionEpoch = nil
+                    UserDefaults.standard.set(true, forKey: DefaultsKey.alarmsSyncedFromWatch)
+                    switch req.operation {
+                    case .add(var item):
+                        if let realID = ackId, realID > 0 {
+                            item.firmwareIndex = realID
+                            alarms.append(item)
+                            showToast("新闹钟 \(item.formattedTime) 已写入 Redmi Watch 2", icon: "alarm.fill")
+                            ble.sendCommand(XiaomiWearProtocol.buildAlarmsQuery())
+                        } else {
+                            // ADD ACK 未携带真实闹钟 ID 时，绝不插入猜测 ID；立即进入受控 (17,0) 查询等待手表权威 ID！
+                            beginPendingAlarmRequest(
+                                expectedSubtype: 0,
+                                expectedAlarmID: nil,
+                                operation: .query,
+                                frame: XiaomiWearProtocol.buildAlarmsQuery(),
+                                pendingToast: "新闹钟已写入，正在同步手表分配的闹钟 ID…"
+                            )
+                        }
+                    case .update(let updated):
+                        if let idx = alarms.firstIndex(where: { $0.id == updated.id || (updated.firmwareIndex > 0 && $0.firmwareIndex == updated.firmwareIndex) }) {
+                            alarms[idx] = updated
+                        }
+                        showToast("闹钟 \(updated.formattedTime) 修改已同步手表", icon: "alarm.fill")
+                        ble.sendCommand(XiaomiWearProtocol.buildAlarmsQuery())
+                    case .toggle(let updated):
+                        if let idx = alarms.firstIndex(where: { $0.id == updated.id || (updated.firmwareIndex > 0 && $0.firmwareIndex == updated.firmwareIndex) }) {
+                            alarms[idx] = updated
+                        }
+                        showToast("闹钟 \(updated.formattedTime) \(updated.isEnabled ? "已开启" : "已关闭")", icon: "alarm.fill")
+                        ble.sendCommand(XiaomiWearProtocol.buildAlarmsQuery())
+                    case .delete(let removed):
+                        alarms.removeAll { $0.id == removed.id || (removed.firmwareIndex > 0 && $0.firmwareIndex == removed.firmwareIndex) }
+                        showToast("已从手表移除闹钟 \(removed.formattedTime)", icon: "trash.fill")
+                        ble.sendCommand(XiaomiWearProtocol.buildAlarmsQuery())
+                    case .query:
+                        break
+                    }
+                }
+            } else {
+                // 未匹配或迟到 ACK：绝不套用至其他请求或修改本地列表，仅发起 (17,0) 核对真表权威状态
+                if let st = status, st != 0 {
+                    appendLog(.warn, "[闹钟 17,\(subtype)] 收到未匹配错误响应 (code=\(st), ackId=\(ackId.map(String.init) ?? "-"))，发起 (17,0) 列表核对")
+                } else {
+                    hasConfirmedWatchAlarms = true
+                    alarmSyncTimedOutSessionEpoch = nil
+                    appendLog(.info, "[闹钟 17,\(subtype)] 收到迟到或未匹配确认 (ackId=\(ackId.map(String.init) ?? "-"))，发起 (17,0) 列表核对")
+                }
+                ble.sendCommand(XiaomiWearProtocol.buildAlarmsQuery())
             }
 
         case .quietModeStatus(let enabled, _, let status):
@@ -582,7 +842,53 @@ final class AppState: ObservableObject {
         if pendingAutoSyncGeneration == reportGen {
             pendingAutoSyncGeneration = nil
         }
+        let now = Date()
+        lastSuccessful0053SyncAt = now
+        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: DefaultsKey.last0053SyncAt)
         return true
+    }
+
+    /// 回到前台时的无感维护：优先补传锁屏期间入队的 Apple 健康数据，若距离上次 0053 同步超过节流窗口则静默拉取最新手表文件与闹钟
+    private func handleAppBecameForeground() async {
+        await flushPendingHealthKitUploadIfNeeded()
+
+        guard ble.connectionPhase.isEncryptedReady,
+              ble.isActivityChannelReady,
+              !isSyncingBLE,
+              !activityTransfer.phase.isRunning else {
+            return
+        }
+
+        let now = Date()
+        if let lastAttempt = lastQuietSyncAttemptAt, now.timeIntervalSince(lastAttempt) < 90 {
+            return
+        }
+
+        let elapsed = lastSuccessful0053SyncAt.map { now.timeIntervalSince($0) } ?? .infinity
+        let hour = Calendar.current.component(.hour, from: now)
+        let hasTodayWatchSleep = sleepNights.contains { night in
+            (night.source == .watchOriginal || night.source == .watchRefined)
+                && !night.isNap
+                && Calendar.current.isDate(night.wakeTime, inSameDayAs: now)
+        }
+        let isMorningCatchWindow = (5...13).contains(hour) && !hasTodayWatchSleep && elapsed >= 180
+        guard elapsed >= 15 * 60 || isMorningCatchWindow else {
+            return
+        }
+
+        lastQuietSyncAttemptAt = now
+        appendLog(.info, isMorningCatchWindow ? "[前台无感同步] 晨间睡眠未入库，自动增量拉取手表 0053 档案与闹钟" : "[前台无感同步] 距上次 0053 同步已满 15 分钟，自动刷新手表档案")
+        ble.enqueueCommands([
+            XiaomiWearProtocol.buildBatteryQuery(),
+            XiaomiWearProtocol.buildAlarmsQuery()
+        ])
+        activityTransfer.startSync(
+            archive: rawArchive,
+            deviceModel: ble.hardwareInfo.modelCode ?? "midr.watch.k65",
+            firmwareVersion: ble.hardwareInfo.firmwareVersion,
+            sessionGeneration: ble.activitySessionGeneration,
+            pauseRealtimeStream: true
+        )
     }
 
     private func retryPendingAutoSyncIfNeeded() {
@@ -737,7 +1043,6 @@ final class AppState: ObservableObject {
             // 3) 刷新设备系统信息与实时流
             let syncSuite: [K65CommandFrame] = [
                 XiaomiWearProtocol.buildBatteryQuery(),
-                XiaomiWearProtocol.buildBasicDeviceStateQuery(),
                 XiaomiWearProtocol.buildDeviceInfoQuery(),
                 XiaomiWearProtocol.buildWatchfaceListQuery(),
                 XiaomiWearProtocol.buildAlarmsQuery(),
@@ -935,7 +1240,6 @@ final class AppState: ObservableObject {
         haptic(.heavy)
         isFindingWatch = true
         var frames: [K65CommandFrame] = [
-            XiaomiWearProtocol.buildDirectMotorVibrationBurst(),
             XiaomiWearProtocol.buildFindWatch(ring: true)
         ]
         frames.append(contentsOf: XiaomiWearProtocol.buildFindWatchIncomingCallAlertFrames(ring: true))
@@ -975,12 +1279,15 @@ final class AppState: ObservableObject {
         haptic(.light)
         settings.dndEnabled.toggle()
         let target = settings.dndEnabled
+        // 已移除 K65 v1.2.253 拒收 (err 1) 的 (2,15) buildDNDSyncWithPhone
         ble.enqueueCommands([
             XiaomiWearProtocol.buildQuietMode(enabled: target),
-            XiaomiWearProtocol.buildDNDSyncWithPhone(target),
             XiaomiWearProtocol.buildQuietModeQuery()
         ])
-        showToast(target ? "已下发手表勿扰开启（正在回读确认）" : "已下发手表勿扰关闭（正在回读确认）", icon: "moon.fill")
+        if ble.hardwareInfo.firmwareVersion == "1.2.253" {
+            appendLog(.info, "[固件提示] K65 v1.2.253 BLE 勿扰回调未注册，如手表未联动请在表端下滑控制中心切换")
+        }
+        showToast(target ? "已下发手表勿扰开启" : "已下发手表勿扰关闭", icon: "moon.fill")
     }
 
     func toggleWristRaise() {
@@ -992,6 +1299,11 @@ final class AppState: ObservableObject {
 
     func selectSideButton(_ shortcut: SideButtonShortcut) {
         haptic(.light)
+        guard shortcut == .workout else {
+            appendLog(.info, "[固件限制] K65 v1.2.253 侧键仅支持运动列表 (type=2,sub=16)，已跳过写入不支持的「\(shortcut.rawValue)」")
+            showToast("K65 v1.2.253 侧键仅支持设为「户外运动」列表", icon: "exclamationmark.circle")
+            return
+        }
         settings.sideButtonShortcut = shortcut
         ble.sendCommand(XiaomiWearProtocol.buildSideButtonShortcut(shortcut))
         showToast("侧键快捷功能已设为：\(shortcut.rawValue)", icon: "button.programmable")
@@ -1024,6 +1336,9 @@ final class AppState: ObservableObject {
                 return
             }
             ble.sendCommand(XiaomiWearProtocol.buildCalendarSync(events: events))
+            if ble.hardwareInfo.firmwareVersion == "1.2.253" {
+                appendLog(.info, "[固件提示] K65 v1.2.253 日历同步 (12,1) 为固件空实现，已按标准协议下发")
+            }
             if events.isEmpty {
                 showToast("未来 3 天暂无日历日程", icon: "calendar")
             } else {
@@ -1059,7 +1374,7 @@ final class AppState: ObservableObject {
     func triggerTestANCSWatchNotification() {
         haptic(.medium)
         if ble.connectionPhase.isLiveConnected || KeychainStore.loadAuthKey() != nil {
-            var frames: [K65CommandFrame] = [XiaomiWearProtocol.buildDirectMotorVibrationBurst()]
+            var frames: [K65CommandFrame] = []
             frames.append(contentsOf: XiaomiWearProtocol.buildDismissWatchNavigationPair(id: 9602))
             frames.append(contentsOf: XiaomiWearProtocol.buildDirectWatchNavigationPair(
                 id: 9602,
@@ -1068,7 +1383,7 @@ final class AppState: ObservableObject {
                 appName: "GlacierWatch"
             ))
             ble.enqueueCommands(frames)
-            showToast("已加密直推测试卡片与震动脉冲至手表", icon: "applewatch.radiowaves.left.and.right")
+            showToast("已加密直推测试卡片至手表", icon: "applewatch.radiowaves.left.and.right")
             return
         }
         Task {
@@ -1195,7 +1510,7 @@ final class AppState: ObservableObject {
         haptic(.medium)
         switch verdict {
         case .allow:
-            var frames: [K65CommandFrame] = [XiaomiWearProtocol.buildNavigationMotorPulse()]
+            var frames: [K65CommandFrame] = []
             frames.append(contentsOf: XiaomiWearProtocol.buildDismissWatchNavigationPair(id: 9603))
             frames.append(contentsOf: XiaomiWearProtocol.buildDirectWatchNavigationPair(
                 id: 9603,
@@ -1210,49 +1525,216 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: - Alarms (Real Watch Bidirectional Sync: 17,0 / 17,1 / 17,2 / 17,4)
+    // MARK: - Alarms (Real Watch Bidirectional Sync: 17,0 / 17,1 / 17,2 / 17,4 / 17,5 — ACK-Confirmed Only)
+
+    private func cancelPendingAlarmRequest() {
+        alarmAckTimeoutTask?.cancel()
+        alarmAckTimeoutTask = nil
+        pendingAlarmRequest = nil
+        isAlarmMutationPending = false
+    }
+
+    private func beginPendingAlarmRequest(
+        expectedSubtype: Int,
+        expectedAlarmID: Int?,
+        operation: PendingAlarmOperation,
+        frame: K65CommandFrame,
+        pendingToast: String
+    ) {
+        cancelPendingAlarmRequest()
+        let epoch = ble.activitySessionGeneration
+        pendingAlarmRequest = PendingAlarmRequest(
+            expectedSubtype: expectedSubtype,
+            expectedAlarmID: expectedAlarmID,
+            operation: operation,
+            sessionEpoch: epoch
+        )
+        isAlarmMutationPending = true
+        ble.sendCommand(frame)
+        showToast(pendingToast, icon: "alarm.fill")
+
+        alarmAckTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            guard let req = self.pendingAlarmRequest, req.sessionEpoch == epoch else { return }
+            self.pendingAlarmRequest = nil
+            self.alarmAckTimeoutTask = nil
+            self.isAlarmMutationPending = false
+            if !self.hasConfirmedWatchAlarms {
+                self.alarmSyncTimedOutSessionEpoch = epoch
+                if !req.isQuery {
+                    self.ambiguousAlarmWriteSessionEpoch = epoch
+                }
+                self.appendLog(.warn, "[闹钟 17,\(req.expectedSubtype)] 等待手表确认超时（4s 无响应）；当前固件未响应 BLE 闹钟同步，请直接在手表端管理闹钟")
+                self.showToast("手表未响应闹钟同步，请直接在手表端设置闹钟", icon: "exclamationmark.triangle.fill")
+            } else if !req.isQuery {
+                // 本会话已有未确认写入超时：锁定当前 BLE 会话的后续全部闹钟写入（即使后续收到 (17,0) 亦不解锁，彻底杜绝迟到 ACK 错配新写入），同时拉取一次只读 (17,0) 对齐展示
+                self.ambiguousAlarmWriteSessionEpoch = epoch
+                self.appendLog(.warn, "[闹钟 17,\(req.expectedSubtype)] 写入确认超时（4s），已锁定本会话后续闹钟修改并发起 (17,0) 只读列表刷新")
+                self.ble.sendCommand(XiaomiWearProtocol.buildAlarmsQuery())
+                self.showToast("上次闹钟写入超时，为防延迟应答串扰，请重新连接手表后再修改闹钟", icon: "exclamationmark.triangle.fill")
+            } else {
+                self.appendLog(.warn, "[闹钟 17,0] 闹钟列表核对超时（4s），请稍后点刷新重试")
+                self.showToast("手表闹钟列表核对超时，请稍后点刷新重试", icon: "exclamationmark.triangle.fill")
+            }
+        }
+    }
+
+    /// 写入前门禁：若当前 BLE 会话曾出现未确认写入超时，锁定本会话后续全部闹钟写入直至重建新 BLE 会话，防止延迟 ACK 错配新请求
+    private func guardAlarmWritableInCurrentSession() -> Bool {
+        guard ambiguousAlarmWriteSessionEpoch != ble.activitySessionGeneration else {
+            appendLog(.warn, "[闹钟同步] 本会话存在超时未确认的闹钟写入，已锁定修改直至重新连接手表；发起 (17,0) 只读刷新")
+            ble.sendCommand(XiaomiWearProtocol.buildAlarmsQuery())
+            showToast("上次闹钟写入超时，为防延迟应答串扰，请重新连接手表后再修改闹钟", icon: "exclamationmark.triangle.fill")
+            return false
+        }
+        return true
+    }
 
     func refreshAlarmsFromWatch() {
         haptic(.light)
-        ble.sendCommand(XiaomiWearProtocol.buildAlarmsQuery())
-        showToast("正在从手表读取真实闹钟…", icon: "alarm.fill")
+        guard ble.connectionPhase.isEncryptedReady else {
+            showToast("请先连接 Redmi Watch 2 再刷新闹钟", icon: "applewatch.radiowaves.left.and.right")
+            return
+        }
+        guard !isAlarmBLESyncUnsupportedOnFirmware else {
+            appendLog(.info, "[固件限制] 当前固件（如 K65 v1.2.253）不支持 BLE 闹钟同步，请在手表端直接管理闹钟")
+            showToast("当前固件不支持手机同步闹钟，请在手表端直接设置", icon: "exclamationmark.circle")
+            return
+        }
+        guard !isAlarmMutationPending else {
+            showToast("正在等待手表确认闹钟请求…", icon: "alarm.fill")
+            return
+        }
+        beginPendingAlarmRequest(
+            expectedSubtype: 0,
+            expectedAlarmID: nil,
+            operation: .query,
+            frame: XiaomiWearProtocol.buildAlarmsQuery(),
+            pendingToast: "已发送闹钟查询，等待手表确认…"
+        )
     }
 
     func toggleAlarm(_ alarm: WatchAlarm) {
-        guard let idx = alarms.firstIndex(where: { $0.id == alarm.id }) else { return }
-        haptic(.light)
-        alarms[idx].isEnabled.toggle()
-        let updated = alarms[idx]
-        if updated.firmwareIndex > 0 {
-            ble.sendCommand(XiaomiWearProtocol.buildAlarmUpdate(updated))
-        } else {
-            ble.sendCommand(XiaomiWearProtocol.buildAlarmCreate(updated))
+        guard let current = alarms.first(where: { $0.id == alarm.id }) else { return }
+        guard ble.connectionPhase.isEncryptedReady else {
+            showToast("请先连接 Redmi Watch 2 再启停闹钟", icon: "applewatch.radiowaves.left.and.right")
+            return
         }
-        showToast("闹钟 \(updated.formattedTime) \(updated.isEnabled ? "已开启" : "已关闭")", icon: "alarm.fill")
+        guard !isAlarmBLESyncUnsupportedOnFirmware else {
+            appendLog(.info, "[固件限制] 当前固件不支持 BLE 启停闹钟，已拦截未确认修改")
+            showToast("当前固件不支持手机同步闹钟，请在手表端直接操作", icon: "exclamationmark.circle")
+            return
+        }
+        guard !isAlarmMutationPending else {
+            showToast("上一条闹钟操作正在等待手表确认…", icon: "alarm.fill")
+            return
+        }
+        guard guardAlarmWritableInCurrentSession() else { return }
+        haptic(.light)
+        var updated = current
+        updated.isEnabled.toggle()
+        let isExisting = updated.firmwareIndex > 0
+        let frame = isExisting
+            ? XiaomiWearProtocol.buildAlarmSetEnabled(updated)
+            : XiaomiWearProtocol.buildAlarmCreate(updated)
+        beginPendingAlarmRequest(
+            expectedSubtype: isExisting ? 5 : 1,
+            expectedAlarmID: isExisting ? updated.firmwareIndex : nil,
+            operation: .toggle(updated),
+            frame: frame,
+            pendingToast: "已发送\(updated.isEnabled ? "开启" : "关闭")闹钟 \(updated.formattedTime)，等待手表确认…"
+        )
+    }
+
+    func updateAlarm(_ alarm: WatchAlarm) {
+        guard alarms.contains(where: { $0.id == alarm.id }) else { return }
+        guard ble.connectionPhase.isEncryptedReady else {
+            showToast("请先连接 Redmi Watch 2 再修改闹钟", icon: "applewatch.radiowaves.left.and.right")
+            return
+        }
+        guard !isAlarmBLESyncUnsupportedOnFirmware else {
+            appendLog(.info, "[固件限制] 当前固件不支持 BLE 修改闹钟，已拦截未确认修改")
+            showToast("当前固件不支持手机同步闹钟，请在手表端直接修改", icon: "exclamationmark.circle")
+            return
+        }
+        guard !isAlarmMutationPending else {
+            showToast("上一条闹钟操作正在等待手表确认…", icon: "alarm.fill")
+            return
+        }
+        guard guardAlarmWritableInCurrentSession() else { return }
+        haptic(.medium)
+        let isExisting = alarm.firmwareIndex > 0
+        let frame = isExisting
+            ? XiaomiWearProtocol.buildAlarmUpdate(alarm)
+            : XiaomiWearProtocol.buildAlarmCreate(alarm)
+        beginPendingAlarmRequest(
+            expectedSubtype: isExisting ? 2 : 1,
+            expectedAlarmID: isExisting ? alarm.firmwareIndex : nil,
+            operation: .update(alarm),
+            frame: frame,
+            pendingToast: "已发送修改闹钟 \(alarm.formattedTime)，等待手表确认…"
+        )
     }
 
     func addAlarm(hour: Int, minute: Int, label: String, repeatMask: UInt8 = 0x7F) {
+        guard ble.connectionPhase.isEncryptedReady else {
+            showToast("请先连接 Redmi Watch 2 再添加闹钟", icon: "applewatch.radiowaves.left.and.right")
+            return
+        }
+        guard !isAlarmBLESyncUnsupportedOnFirmware else {
+            appendLog(.info, "[固件限制] 当前固件不支持 BLE 新建闹钟，已拦截未确认写入")
+            showToast("当前固件不支持手机写入闹钟，请在手表端直接添加", icon: "exclamationmark.circle")
+            return
+        }
+        guard !isAlarmMutationPending else {
+            showToast("上一条闹钟操作正在等待手表确认…", icon: "alarm.fill")
+            return
+        }
+        guard guardAlarmWritableInCurrentSession() else { return }
         haptic(.medium)
-        let nextIndex = (alarms.map(\.firmwareIndex).max() ?? 0) + 1
         let item = WatchAlarm(
-            firmwareIndex: nextIndex,
+            firmwareIndex: 0,
             hour: hour,
             minute: minute,
-            label: label.isEmpty ? "每天" : label,
+            label: label.trimmingCharacters(in: .whitespacesAndNewlines),
             isEnabled: true,
             repeatMask: repeatMask
         )
-        alarms.append(item)
-        // 关键修复：新建闹钟必须发 Clock.ADD_CLOCK (17,1)，手表分配真实 ID 后自动 (17,0) 回读对齐！
-        ble.sendCommand(XiaomiWearProtocol.buildAlarmCreate(item))
-        showToast("正在向手表新建闹钟 \(item.formattedTime)…", icon: "alarm.fill")
+        // 新建闹钟发 Clock.ADD_CLOCK (17,1)，绝不伪造猜测 ID；仅在 ACK 返回真实 ID 或 (17,0) 列表返回后才入列！
+        beginPendingAlarmRequest(
+            expectedSubtype: 1,
+            expectedAlarmID: nil,
+            operation: .add(item),
+            frame: XiaomiWearProtocol.buildAlarmCreate(item),
+            pendingToast: "已发送新建闹钟 \(item.formattedTime)，等待手表确认…"
+        )
     }
 
     func deleteAlarm(_ alarm: WatchAlarm) {
+        guard alarms.contains(where: { $0.id == alarm.id }) else { return }
+        guard ble.connectionPhase.isEncryptedReady else {
+            showToast("请先连接 Redmi Watch 2 再删除闹钟", icon: "applewatch.radiowaves.left.and.right")
+            return
+        }
+        guard !isAlarmBLESyncUnsupportedOnFirmware else {
+            appendLog(.info, "[固件限制] 当前固件不支持 BLE 删除闹钟，已拦截未确认删除")
+            showToast("当前固件不支持手机删除闹钟，请在手表端直接操作", icon: "exclamationmark.circle")
+            return
+        }
+        guard !isAlarmMutationPending else {
+            showToast("上一条闹钟操作正在等待手表确认…", icon: "alarm.fill")
+            return
+        }
+        guard guardAlarmWritableInCurrentSession() else { return }
         haptic(.light)
-        alarms.removeAll { $0.id == alarm.id }
-        ble.sendCommand(XiaomiWearProtocol.buildAlarmDelete(alarm))
-        showToast("已从手表移除闹钟 \(alarm.formattedTime)", icon: "trash.fill")
+        beginPendingAlarmRequest(
+            expectedSubtype: 4,
+            expectedAlarmID: alarm.firmwareIndex > 0 ? alarm.firmwareIndex : nil,
+            operation: .delete(alarm),
+            frame: XiaomiWearProtocol.buildAlarmDelete(alarm),
+            pendingToast: "已发送删除闹钟 \(alarm.formattedTime)，等待手表确认…"
+        )
     }
 
     func refreshAndPushWeather() {
@@ -1272,37 +1754,418 @@ final class AppState: ObservableObject {
         commitHealthBundleNow()
     }
 
-    /// 手表同步完成后，若已获 Apple 健康写权限，自动将手表数据单向上传至 Apple 健康（绝不反向回读！）
-    private func autoUploadWatchDataToAppleHealthIfAuthorized() async {
-        #if !FREE_SIGN_NO_HEALTHKIT
-        guard healthKit.isAuthorized, hasRealWatchHealthData, !isSyncingHealthKit else { return }
-        isSyncingHealthKit = true
-        defer { isSyncingHealthKit = false }
+    private func setPendingHealthKitUpload(_ pending: Bool) {
+        hasPendingHealthKitUpload = pending
+        UserDefaults.standard.set(pending, forKey: DefaultsKey.pendingHKUpload)
+    }
+
+    nonisolated private static var pendingHealthKitQueueFileURL: URL {
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
+        let dir = base.appendingPathComponent("GlacierWatch", isDirectory: true)
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir.appendingPathComponent("pending_hk_uploads_v1.json")
+    }
+
+    private func allocateMonotonicHealthKitSyncVersion(at now: Date = Date()) -> Int {
+        let base = max(1, Int(now.timeIntervalSince1970))
+        let next = max(base, lastAssignedHealthKitSyncVersion + 1)
+        lastAssignedHealthKitSyncVersion = next
+        return next
+    }
+
+    private static func sleepNightDedupKey(_ night: SleepNightSummary) -> String {
+        night.stableSessionKey.isEmpty ? night.id.uuidString : night.stableSessionKey
+    }
+
+    /// 过滤掉已被更高 `syncVersion` 上传或已在队列中存在更新版本的睡眠记录，彻底防止旧日重试回退 HealthKit 中较新的睡眠分期！
+    private func nonSupersededWatchNights(for payload: PendingHealthKitUploadPayload) -> [SleepNightSummary] {
+        var newerQueuedKeys = Set<String>()
+        for other in pendingHealthKitUploadQueue where other.dayKey != payload.dayKey || other.generation != payload.generation {
+            if other.syncVersion > payload.syncVersion || other.generation > payload.generation {
+                for n in other.watchNights {
+                    newerQueuedKeys.insert(Self.sleepNightDedupKey(n))
+                }
+            }
+        }
+        return payload.watchNights.filter { night in
+            let key = Self.sleepNightDedupKey(night)
+            if let uploadedVer = lastUploadedSleepSyncVersionByKey[key], uploadedVer >= payload.syncVersion {
+                return false
+            }
+            if newerQueuedKeys.contains(key) {
+                return false
+            }
+            return true
+        }
+    }
+
+    private func recordUploadedSleepSyncVersions(nights: [SleepNightSummary], syncVersion: Int) {
+        guard !nights.isEmpty else { return }
+        var changed = false
+        for night in nights {
+            let key = Self.sleepNightDedupKey(night)
+            let prev = lastUploadedSleepSyncVersionByKey[key] ?? 0
+            if syncVersion > prev {
+                lastUploadedSleepSyncVersionByKey[key] = syncVersion
+                changed = true
+            }
+        }
+        guard changed else { return }
+        if lastUploadedSleepSyncVersionByKey.count > 200 {
+            let topEntries = lastUploadedSleepSyncVersionByKey.sorted { $0.value > $1.value }.prefix(200)
+            lastUploadedSleepSyncVersionByKey = Dictionary(uniqueKeysWithValues: topEntries.map { ($0.key, $0.value) })
+        }
+        if let encoded = try? JSONEncoder().encode(lastUploadedSleepSyncVersionByKey) {
+            UserDefaults.standard.set(encoded, forKey: DefaultsKey.uploadedSleepSyncVersions)
+        }
+    }
+
+    private func makeCurrentHealthKitUploadPayload(generation: UInt64) -> PendingHealthKitUploadPayload {
+        let now = Date()
+        let syncVer = allocateMonotonicHealthKitSyncVersion(at: now)
         let watchNights = sleepNights.filter { $0.source == .watchOriginal || $0.source == .watchRefined }
-        do {
-            let summary = try await healthKit.saveFullDailyBundle(
-                night: activeSleepNight,
-                extraNights: watchNights,
-                snapshot: dailySnapshot,
-                isLiveWatchData: hasRealWatchHealthData
+        return PendingHealthKitUploadPayload(
+            dayKey: dailySnapshot.dayKey,
+            snapshot: dailySnapshot,
+            watchNights: watchNights,
+            isLiveWatchData: hasRealWatchHealthData,
+            queuedAt: now,
+            generation: generation,
+            syncVersion: syncVer
+        )
+    }
+
+    #if !FREE_SIGN_NO_HEALTHKIT
+    private static func sanitizeAndMergePendingHealthKitPayloads(
+        _ items: [PendingHealthKitUploadPayload]
+    ) -> [PendingHealthKitUploadPayload] {
+        var byDay: [String: PendingHealthKitUploadPayload] = [:]
+        for item in items {
+            guard !item.dayKey.isEmpty else { continue }
+            let watchOnly = item.watchNights.filter { $0.source == .watchOriginal || $0.source == .watchRefined }
+            let clean = PendingHealthKitUploadPayload(
+                dayKey: item.dayKey,
+                snapshot: item.snapshot,
+                watchNights: watchOnly,
+                isLiveWatchData: item.isLiveWatchData,
+                queuedAt: item.queuedAt,
+                generation: item.generation,
+                syncVersion: item.syncVersion
             )
-            appendLog(.rx, "[HealthKit单向上传] \(summary)")
+            if let existing = byDay[clean.dayKey] {
+                if clean.generation >= existing.generation {
+                    byDay[clean.dayKey] = clean
+                }
+            } else {
+                byDay[clean.dayKey] = clean
+            }
+        }
+        return byDay.values.sorted { $0.dayKey < $1.dayKey }
+    }
+
+    /// 若启动于设备首次解锁前 (BFU) 导致磁盘队列暂不可读，解锁后重新加载并与内存暂存载荷合并（绝不覆写丢失磁盘历史！）
+    private func reloadDeferredPendingHealthKitQueueIfNeeded() {
+        guard pendingHealthKitQueueLoadDeferred else { return }
+        let url = Self.pendingHealthKitQueueFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            pendingHealthKitQueueLoadDeferred = false
+            persistPendingHealthKitUploadQueue()
+            return
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            let decoded = try JSONDecoder().decode([PendingHealthKitUploadPayload].self, from: data)
+            let diskPayloads = Self.sanitizeAndMergePendingHealthKitPayloads(decoded)
+            let diskMaxGen = diskPayloads.map(\.generation).max() ?? 0
+            let diskMaxSyncVer = diskPayloads.map(\.syncVersion).max() ?? 0
+            var nextSyncVer = max(lastAssignedHealthKitSyncVersion, diskMaxSyncVer)
+            // 将 BFU 期间内存暂存的载荷代际与 syncVersion 平移至磁盘最大值之上，确保新采集数据永远高于磁盘旧版本
+            let rebasedInMemory: [PendingHealthKitUploadPayload] = pendingHealthKitUploadQueue.map { item in
+                var copy = item
+                copy.generation = diskMaxGen &+ max(1, item.generation)
+                if copy.syncVersion <= nextSyncVer {
+                    nextSyncVer += 1
+                    copy.syncVersion = nextSyncVer
+                } else {
+                    nextSyncVer = copy.syncVersion
+                }
+                return copy
+            }
+            let merged = Self.sanitizeAndMergePendingHealthKitPayloads(diskPayloads + rebasedInMemory)
+            pendingHealthKitUploadQueue = merged
+            healthKitUploadRequestedGeneration = max(
+                healthKitUploadRequestedGeneration,
+                merged.map(\.generation).max() ?? diskMaxGen
+            )
+            lastAssignedHealthKitSyncVersion = max(
+                lastAssignedHealthKitSyncVersion,
+                merged.map(\.syncVersion).max() ?? nextSyncVer
+            )
+            pendingHealthKitQueueLoadDeferred = false
+            persistPendingHealthKitUploadQueue()
+            appendLog(.info, "[HealthKit待上传队列] 已恢复读取并合并磁盘待传队列（共 \(merged.count) 天）")
+        } catch is DecodingError {
+            pendingHealthKitQueueLoadDeferred = false
+            persistPendingHealthKitUploadQueue()
         } catch {
-            appendLog(.warn, "[HealthKit自动上传未完成] \(error.localizedDescription)")
+            // 仍处于 BFU 不可读状态：保持 deferred 为 true，严禁覆写或清空磁盘原文件
+            setPendingHealthKitUpload(true)
+        }
+    }
+    #endif
+
+    private func persistPendingHealthKitUploadQueue() {
+        #if FREE_SIGN_NO_HEALTHKIT
+        pendingHealthKitUploadQueue.removeAll()
+        setPendingHealthKitUpload(false)
+        try? FileManager.default.removeItem(at: Self.pendingHealthKitQueueFileURL)
+        #else
+        if pendingHealthKitQueueLoadDeferred {
+            reloadDeferredPendingHealthKitQueueIfNeeded()
+            if pendingHealthKitQueueLoadDeferred {
+                setPendingHealthKitUpload(true)
+            }
+            return
+        }
+        let url = Self.pendingHealthKitQueueFileURL
+        if pendingHealthKitUploadQueue.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            setPendingHealthKitUpload(false)
+            return
+        }
+        setPendingHealthKitUpload(true)
+        do {
+            let data = try JSONEncoder().encode(pendingHealthKitUploadQueue)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            appendLog(.warn, "[HealthKit待上传队列] 落盘失败：\(error.localizedDescription)")
         }
         #endif
     }
+
+    private func loadPersistedPendingHealthKitUploadQueue() {
+        #if FREE_SIGN_NO_HEALTHKIT
+        pendingHealthKitUploadQueue.removeAll()
+        lastUploadedSleepSyncVersionByKey.removeAll()
+        setPendingHealthKitUpload(false)
+        try? FileManager.default.removeItem(at: Self.pendingHealthKitQueueFileURL)
+        #else
+        if let verData = UserDefaults.standard.data(forKey: DefaultsKey.uploadedSleepSyncVersions),
+           let decodedVers = try? JSONDecoder().decode([String: Int].self, from: verData) {
+            lastUploadedSleepSyncVersionByKey = decodedVers
+            lastAssignedHealthKitSyncVersion = max(
+                lastAssignedHealthKitSyncVersion,
+                decodedVers.values.max() ?? 0
+            )
+        }
+        let url = Self.pendingHealthKitQueueFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            pendingHealthKitQueueLoadDeferred = false
+            pendingHealthKitUploadQueue = []
+            // 兼容旧版 Bool 标记迁移：若有旧标记且当前已载入手表数据，立即转为不可变按日载荷落盘
+            let legacyFlag = UserDefaults.standard.bool(forKey: DefaultsKey.pendingHKUpload)
+            if legacyFlag && hasRealWatchHealthData {
+                healthKitUploadRequestedGeneration &+= 1
+                let migrated = makeCurrentHealthKitUploadPayload(generation: healthKitUploadRequestedGeneration)
+                enqueuePendingHealthKitPayload(migrated)
+            } else {
+                setPendingHealthKitUpload(false)
+            }
+            return
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            let decoded = try JSONDecoder().decode([PendingHealthKitUploadPayload].self, from: data)
+            pendingHealthKitQueueLoadDeferred = false
+            pendingHealthKitUploadQueue = Self.sanitizeAndMergePendingHealthKitPayloads(decoded)
+            healthKitUploadRequestedGeneration = max(
+                healthKitUploadRequestedGeneration,
+                pendingHealthKitUploadQueue.map(\.generation).max() ?? 0
+            )
+            lastAssignedHealthKitSyncVersion = max(
+                lastAssignedHealthKitSyncVersion,
+                pendingHealthKitUploadQueue.map(\.syncVersion).max() ?? 0
+            )
+            setPendingHealthKitUpload(!pendingHealthKitUploadQueue.isEmpty)
+        } catch let decodingError as DecodingError {
+            pendingHealthKitQueueLoadDeferred = false
+            pendingHealthKitUploadQueue = []
+            setPendingHealthKitUpload(false)
+            appendLog(.warn, "[HealthKit待上传队列] 历史队列文件解码失败：\(decodingError.localizedDescription)")
+        } catch {
+            // 文件存在但无法读取（如 BFU 首次解锁前受保护）：严禁清空或覆写磁盘，标记 deferred 待解锁后合并重载
+            pendingHealthKitQueueLoadDeferred = true
+            setPendingHealthKitUpload(true)
+            appendLog(.info, "[HealthKit待上传队列] 设备尚未完成首次解锁，暂缓读取磁盘待传队列并保留原文件（\(error.localizedDescription)）")
+        }
+        #endif
+    }
+
+    private func enqueuePendingHealthKitPayload(_ payload: PendingHealthKitUploadPayload) {
+        #if !FREE_SIGN_NO_HEALTHKIT
+        if let idx = pendingHealthKitUploadQueue.firstIndex(where: { $0.dayKey == payload.dayKey }) {
+            if payload.generation >= pendingHealthKitUploadQueue[idx].generation {
+                pendingHealthKitUploadQueue[idx] = payload
+            }
+        } else {
+            pendingHealthKitUploadQueue.append(payload)
+        }
+        pendingHealthKitUploadQueue.sort { $0.dayKey < $1.dayKey }
+        persistPendingHealthKitUploadQueue()
+        #endif
+    }
+
+    private func removePendingHealthKitPayload(dayKey: String, completedGeneration: UInt64) {
+        #if !FREE_SIGN_NO_HEALTHKIT
+        let before = pendingHealthKitUploadQueue.count
+        pendingHealthKitUploadQueue.removeAll { entry in
+            entry.dayKey == dayKey && entry.generation <= completedGeneration
+        }
+        if pendingHealthKitUploadQueue.count != before || hasPendingHealthKitUpload != !pendingHealthKitUploadQueue.isEmpty {
+            persistPendingHealthKitUploadQueue()
+        }
+        #endif
+    }
+
+    /// 锁屏解锁或回到前台后，自动补传后台同步期间暂存的不可变按日手表健康快照至 Apple 健康（跨午夜/重启不丢昨日指标）
+    private func flushPendingHealthKitUploadIfNeeded() async {
+        #if FREE_SIGN_NO_HEALTHKIT
+        if !pendingHealthKitUploadQueue.isEmpty || hasPendingHealthKitUpload {
+            pendingHealthKitUploadQueue.removeAll()
+            persistPendingHealthKitUploadQueue()
+        }
+        return
+        #else
+        reloadDeferredPendingHealthKitQueueIfNeeded()
+        if pendingHealthKitQueueLoadDeferred {
+            return
+        }
+        guard !pendingHealthKitUploadQueue.isEmpty else {
+            if hasPendingHealthKitUpload {
+                persistPendingHealthKitUploadQueue()
+            }
+            return
+        }
+        healthKit.refreshWriteAuthorizationStatus()
+        guard UIApplication.shared.isProtectedDataAvailable else { return }
+        // 若暂时未获写权限，仅跳过排空而不删除已落盘的历史快照，待用户重新授权后仍可完整补传
+        guard healthKit.isAuthorized else { return }
+        if isSyncingHealthKit {
+            // 若此刻在途 HealthKit 写入正因先前锁屏而即将返回失败，记录解锁补传信号以待在途释放后立刻重排空
+            pendingUnlockDrainRequested = true
+            return
+        }
+        await drainAutoHealthKitUploadsIfPossible()
+        #endif
+    }
+
+    /// 手表同步完成后，若已获 Apple 健康写权限，先将不可变按日快照入队落盘，再按序单向上传至 Apple 健康；锁屏或重启跨午夜绝不丢失昨日数据！
+    private func autoUploadWatchDataToAppleHealthIfAuthorized() async {
+        #if !FREE_SIGN_NO_HEALTHKIT
+        reloadDeferredPendingHealthKitQueueIfNeeded()
+        healthKit.refreshWriteAuthorizationStatus()
+        guard healthKit.isAuthorized, hasRealWatchHealthData else { return }
+        // 先单调递增代际并将当日不可变快照持久化入队，再尝试排空上传，彻底杜绝锁屏/跨午夜/并发完成丢数据！
+        healthKitUploadRequestedGeneration &+= 1
+        let payload = makeCurrentHealthKitUploadPayload(generation: healthKitUploadRequestedGeneration)
+        enqueuePendingHealthKitPayload(payload)
+        await drainAutoHealthKitUploadsIfPossible()
+        #endif
+    }
+
+    #if !FREE_SIGN_NO_HEALTHKIT
+    private func drainAutoHealthKitUploadsIfPossible() async {
+        reloadDeferredPendingHealthKitQueueIfNeeded()
+        if pendingHealthKitQueueLoadDeferred {
+            return
+        }
+        guard !pendingHealthKitUploadQueue.isEmpty else {
+            if hasPendingHealthKitUpload {
+                persistPendingHealthKitUploadQueue()
+            }
+            return
+        }
+        guard UIApplication.shared.isProtectedDataAvailable else {
+            appendLog(.info, "[HealthKit待上传] 手机锁屏中，已持久暂存 \(pendingHealthKitUploadQueue.count) 份按日手表快照，解锁后自动单向补传 Apple 健康")
+            return
+        }
+        guard !isSyncingHealthKit else { return }
+        isSyncingHealthKit = true
+        var retryAfterRelease = false
+        var failedDayKeysThisPass = Set<String>()
+
+        while let nextPayload = pendingHealthKitUploadQueue.first(where: { !failedDayKeysThisPass.contains($0.dayKey) }) {
+            pendingUnlockDrainRequested = false
+            guard healthKit.isAuthorized else {
+                // 未授权时保留队列不删除，待用户重新授权后补传
+                break
+            }
+            guard UIApplication.shared.isProtectedDataAvailable else {
+                appendLog(.info, "[HealthKit待上传] 补传期间设备锁屏，已保留 \(pendingHealthKitUploadQueue.count) 份按日快照待解锁自动补传")
+                break
+            }
+            let nightsToUpload = nonSupersededWatchNights(for: nextPayload)
+            let primaryNight = nightsToUpload.first(where: { !$0.isNap }) ?? nightsToUpload.first
+            do {
+                let summary = try await healthKit.saveFullDailyBundle(
+                    night: primaryNight,
+                    extraNights: nightsToUpload,
+                    snapshot: nextPayload.snapshot,
+                    isLiveWatchData: nextPayload.isLiveWatchData,
+                    syncVersion: nextPayload.syncVersion
+                )
+                recordUploadedSleepSyncVersions(nights: nightsToUpload, syncVersion: nextPayload.syncVersion)
+                healthKitUploadCompletedGeneration = max(healthKitUploadCompletedGeneration, nextPayload.generation)
+                removePendingHealthKitPayload(dayKey: nextPayload.dayKey, completedGeneration: nextPayload.generation)
+                appendLog(.rx, "[HealthKit单向上传 \(nextPayload.dayKey)] \(summary)")
+            } catch {
+                if HealthKitManager.isDatabaseInaccessibleError(error) {
+                    if pendingUnlockDrainRequested && UIApplication.shared.isProtectedDataAvailable {
+                        retryAfterRelease = true
+                        appendLog(.info, "[HealthKit待上传] 写入返回期间检测到设备已解锁，释放后立即重试补传")
+                    } else {
+                        appendLog(.info, "[HealthKit待上传] 健康数据库锁屏加密暂不可写，已保留 \(pendingHealthKitUploadQueue.count) 份按日快照待解锁自动补传")
+                    }
+                    break
+                } else {
+                    // 非锁屏错误（临时失败/取消等）：绝不静默删除待传快照，本轮标记跳过以继续排空其余日期（零队头阻塞 + 零数据丢失）！
+                    failedDayKeysThisPass.insert(nextPayload.dayKey)
+                    healthKit.refreshWriteAuthorizationStatus()
+                    appendLog(.warn, "[HealthKit待上传延后重试 \(nextPayload.dayKey)] 写入未完成（已保留快照待重试，继续排空其余日期）：\(error.localizedDescription)")
+                    if !healthKit.isAuthorized {
+                        break
+                    }
+                    continue
+                }
+            }
+        }
+
+        if pendingUnlockDrainRequested && !pendingHealthKitUploadQueue.isEmpty && UIApplication.shared.isProtectedDataAvailable && healthKit.isAuthorized {
+            retryAfterRelease = true
+        }
+        pendingUnlockDrainRequested = false
+        isSyncingHealthKit = false
+        if retryAfterRelease {
+            await drainAutoHealthKitUploadsIfPossible()
+        }
+    }
+    #endif
 
     func testHealthKitAuthorizationOnly() {
         guard !isSyncingHealthKit else { return }
         haptic(.light)
         isSyncingHealthKit = true
         Task {
-            defer { self.isSyncingHealthKit = false }
             let ok = await healthKit.requestAuthorization()
+            self.isSyncingHealthKit = false
             if ok {
                 appendLog(.rx, "Apple 健康单向写入权限已通过")
                 showToast("Apple 健康已授权，将单向上传手表数据", icon: "heart.fill")
+                await flushPendingHealthKitUploadIfNeeded()
             } else {
                 appendLog(.warn, "HealthKit 授权未通过：\(healthKit.statusText)")
                 showToast("HealthKit 授权失败，请检查签名权限", icon: "exclamationmark.triangle.fill")
@@ -1314,16 +2177,48 @@ final class AppState: ObservableObject {
         guard !isSyncingHealthKit else { return }
         haptic(.medium)
         isSyncingHealthKit = true
+        #if !FREE_SIGN_NO_HEALTHKIT
+        reloadDeferredPendingHealthKitQueueIfNeeded()
+        #endif
+        healthKitUploadRequestedGeneration &+= 1
+        let targetGen = healthKitUploadRequestedGeneration
+        let payload = makeCurrentHealthKitUploadPayload(generation: targetGen)
+        #if !FREE_SIGN_NO_HEALTHKIT
+        // 已授权时先以原始 targetGen 入队持久化，确保写入期间设备解锁可感知队列并触发重试；未授权时不预入队
+        let preEnqueued = healthKit.isAuthorized
+        if preEnqueued {
+            enqueuePendingHealthKitPayload(payload)
+        }
+        pendingUnlockDrainRequested = false
+        #endif
+        let nightsToUpload = nonSupersededWatchNights(for: payload)
+        let primaryNight: SleepNightSummary? = {
+            if let active = activeSleepNight,
+               nightsToUpload.contains(where: { Self.sleepNightDedupKey($0) == Self.sleepNightDedupKey(active) }) {
+                return active
+            }
+            return nightsToUpload.first(where: { !$0.isNap }) ?? nightsToUpload.first
+        }()
         Task {
-            defer { self.isSyncingHealthKit = false }
-            let watchNights = sleepNights.filter { $0.source == .watchOriginal || $0.source == .watchRefined }
+            #if !FREE_SIGN_NO_HEALTHKIT
+            var shouldDrainFollowUp = false
+            #endif
             do {
                 let summary = try await healthKit.saveFullDailyBundle(
-                    night: activeSleepNight,
-                    extraNights: watchNights,
-                    snapshot: dailySnapshot,
-                    isLiveWatchData: hasRealWatchHealthData
+                    night: primaryNight,
+                    extraNights: nightsToUpload,
+                    snapshot: payload.snapshot,
+                    isLiveWatchData: payload.isLiveWatchData,
+                    syncVersion: payload.syncVersion
                 )
+                recordUploadedSleepSyncVersions(nights: nightsToUpload, syncVersion: payload.syncVersion)
+                healthKitUploadCompletedGeneration = max(healthKitUploadCompletedGeneration, targetGen)
+                removePendingHealthKitPayload(dayKey: payload.dayKey, completedGeneration: targetGen)
+                #if !FREE_SIGN_NO_HEALTHKIT
+                if !pendingHealthKitUploadQueue.isEmpty && UIApplication.shared.isProtectedDataAvailable && healthKit.isAuthorized {
+                    shouldDrainFollowUp = true
+                }
+                #endif
                 appendLog(.rx, "HealthKit 单向上传成功: \(summary)")
                 showToast(summary, icon: "heart.fill")
             } catch {
@@ -1332,10 +2227,39 @@ final class AppState: ObservableObject {
                 appendLog(.info, "免费自签兜底：已复制睡眠四分期与体能 JSON 到剪贴板")
                 showToast("已复制健康 JSON 到剪贴板", icon: "doc.on.clipboard.fill")
                 #else
-                appendLog(.warn, "HealthKit 写入失败: \(error.localizedDescription)")
-                showToast("写入失败：请在系统健康中授予权限", icon: "exclamationmark.triangle.fill")
+                if HealthKitManager.isDatabaseInaccessibleError(error) {
+                    // 始终复用发起前分配的原始 targetGen 入队（绝不覆写等待期间新同步的更高代际同日快照）
+                    enqueuePendingHealthKitPayload(payload)
+                    if (pendingUnlockDrainRequested || UIApplication.shared.isProtectedDataAvailable) && healthKit.isAuthorized {
+                        shouldDrainFollowUp = true
+                    }
+                    appendLog(.info, "[HealthKit待上传] 健康数据库锁屏加密暂不可写，已落盘暂存待解锁自动补传")
+                    showToast("设备锁屏暂不可写，解锁后将自动补传 Apple 健康", icon: "lock.fill")
+                } else {
+                    healthKit.refreshWriteAuthorizationStatus()
+                    // 仅当用户明确未授权且本次手动提交曾预入队时移除该次 targetGen；若仍已授权则保留快照绝不丢弃数据
+                    if !healthKit.isAuthorized && preEnqueued {
+                        removePendingHealthKitPayload(dayKey: payload.dayKey, completedGeneration: targetGen)
+                    } else if pendingUnlockDrainRequested && !pendingHealthKitUploadQueue.isEmpty && UIApplication.shared.isProtectedDataAvailable && healthKit.isAuthorized {
+                        shouldDrainFollowUp = true
+                    }
+                    appendLog(.warn, "HealthKit 写入失败: \(error.localizedDescription)")
+                    showToast("写入失败：请在系统健康中授予权限", icon: "exclamationmark.triangle.fill")
+                }
                 #endif
             }
+            #if !FREE_SIGN_NO_HEALTHKIT
+            if pendingUnlockDrainRequested && !pendingHealthKitUploadQueue.isEmpty && UIApplication.shared.isProtectedDataAvailable && healthKit.isAuthorized {
+                shouldDrainFollowUp = true
+            }
+            pendingUnlockDrainRequested = false
+            #endif
+            self.isSyncingHealthKit = false
+            #if !FREE_SIGN_NO_HEALTHKIT
+            if shouldDrainFollowUp {
+                await self.drainAutoHealthKitUploadsIfPossible()
+            }
+            #endif
         }
     }
 
@@ -1648,6 +2572,23 @@ final class AppState: ObservableObject {
             snap.hrvSourceFileIDHex = nil
         }
 
+        // 5.5) 纯手表 28 天本地趋势基线与 7/28 日负荷（来自 RawHealthArchive 历史手表文件，零 Apple 健康回读）
+        if let baseRHR = patch.watchBaselineRestingHR {
+            snap.baselineRestingHR = baseRHR
+        }
+        if let baseHRV = patch.watchBaselineHRVMs {
+            snap.baselineHRVMs = baseHRV
+            if snap.hasRealWatchHRV && snap.stress.hrvSDNNMs > 0 && baseHRV > 1 {
+                snap.stress.hrvBaselineDeltaPercent = Int(((snap.stress.hrvSDNNMs - baseHRV) / baseHRV * 100.0).rounded())
+            }
+        }
+        if let l7 = patch.watchDaily7Loads, l7.count == 7 {
+            snap.realDaily7Loads = l7
+        }
+        if let c28 = patch.watchChronic28Load {
+            snap.realChronic28Load = c28
+        }
+
         if appliedWatchDailyMetric {
             snap.lastWatchMetricSyncAt = now
         }
@@ -1708,6 +2649,8 @@ final class AppState: ObservableObject {
                     sleepSyncStatus = .noSleepFilesOnWatch(
                         hint: "已解析 \(report.parsedFileCount + report.partialFileCount) 份手表文件，但未包含睡眠记录。提示：若「小米运动健康」刚同步过，手表可能已清空已上传睡眠缓存。"
                     )
+                } else if report.corruptedFileCount > 0 {
+                    sleepSyncStatus = .failed(reason: "已拉取 \(report.corruptedFileCount) 份手表文件但解析异常（详见异常诊断）")
                 }
             }
         } else {
@@ -1721,6 +2664,8 @@ final class AppState: ObservableObject {
                 sleepSyncStatus = .noSleepFilesOnWatch(
                     hint: "已解析 \(report.parsedFileCount + report.partialFileCount) 份手表文件，但未包含睡眠记录。提示：若「小米运动健康」刚同步过，手表可能已清空已上传睡眠缓存。"
                 )
+            } else if report.corruptedFileCount > 0 {
+                sleepSyncStatus = .failed(reason: "本地归档中 \(report.corruptedFileCount) 份手表文件解析异常（详见异常诊断）")
             }
         }
 
@@ -1733,6 +2678,14 @@ final class AppState: ObservableObject {
         persistHealthCache()
 
         appendLog(.info, "[精算引擎] 完整 \(report.parsedFileCount) / 部分 \(report.partialFileCount) / 未支持 \(report.unsupportedFileCount) / 异常 \(report.corruptedFileCount) · 睡眠 \(watchNights.count) 段 · \(report.badgeSummary)")
+        if !report.corruptedFileDetails.isEmpty {
+            let maxLogged = 6
+            let preview = report.corruptedFileDetails.prefix(maxLogged).joined(separator: " | ")
+            let moreSuffix = report.corruptedFileDetails.count > maxLogged
+                ? " …另 \(report.corruptedFileDetails.count - maxLogged) 份"
+                : ""
+            appendLog(.warn, "[精算异常明细] \(preview)\(moreSuffix)")
+        }
         if announceToast {
             showToast("原始健康精算完成：\(report.badgeSummary)", icon: "waveform.path.ecg")
         }
@@ -1828,12 +2781,13 @@ final class AppState: ObservableObject {
         let url = Self.healthCacheFileURL
         guard let data = try? Data(contentsOf: url),
               let cache = try? JSONDecoder().decode(PersistedHealthCache.self, from: data),
-              cache.version == 1 else {
+              (cache.version == 1 || cache.version == 2) else {
             return
         }
 
         var loadedSnap = cache.dailySnapshot
         let rolledOver = loadedSnap.rollOverDayIfNeeded(now: Date())
+        let isLegacyV1Cache = (cache.version == 1)
         // 严格只保留手表直拉数据：清除旧版本曾从 Apple 健康回读并缓存的睡眠与非手表体征字段
         if !loadedSnap.hasRealSteps { loadedSnap.todaySteps = 0 }
         if !loadedSnap.hasWatchCalories { loadedSnap.activeCalories = 0 }
@@ -1851,29 +2805,34 @@ final class AppState: ObservableObject {
         }
         if !loadedSnap.hasRealWatchHRV {
             loadedSnap.stress.hrvSDNNMs = 0
+            loadedSnap.stress.hrvBaselineDeltaPercent = 0
         }
-        // 已彻底停用 Apple 健康基线回读：清除所有来自 Apple 健康的基线、运动记录与依赖 Apple 基线的 HRV 差值
-        let hadLegacyHKFields = loadedSnap.hasAnyHealthKitMetric
-            || loadedSnap.baselineRestingHR != nil
-            || loadedSnap.baselineHRVMs != nil
-            || loadedSnap.realDaily7Loads != nil
-            || loadedSnap.realChronic28Load != nil
-            || loadedSnap.hasRealWorkout
-            || loadedSnap.latestWorkout.activeCalories > 0
-            || loadedSnap.latestWorkout.distanceMeters > 0
-            || loadedSnap.stress.hrvBaselineDeltaPercent != 0
-        loadedSnap.stress.hrvBaselineDeltaPercent = 0
-        loadedSnap.baselineRestingHR = nil
-        loadedSnap.baselineHRVMs = nil
-        loadedSnap.latestWorkout = DailyHealthSnapshot.empty().latestWorkout
-        loadedSnap.hasRealWorkout = false
+        // v1 旧缓存可能含有从 Apple 健康回读的基线与运动记录，升级至 v2 时一次性净化；v2 缓存中保留纯手表 28 天聚合基线！
+        let hadLegacyHKFields = isLegacyV1Cache && (
+            loadedSnap.hasAnyHealthKitMetric
+                || loadedSnap.baselineRestingHR != nil
+                || loadedSnap.baselineHRVMs != nil
+                || loadedSnap.realDaily7Loads != nil
+                || loadedSnap.realChronic28Load != nil
+                || loadedSnap.hasRealWorkout
+                || loadedSnap.latestWorkout.activeCalories > 0
+                || loadedSnap.latestWorkout.distanceMeters > 0
+                || loadedSnap.stress.hrvBaselineDeltaPercent != 0
+        )
+        if isLegacyV1Cache {
+            loadedSnap.stress.hrvBaselineDeltaPercent = 0
+            loadedSnap.baselineRestingHR = nil
+            loadedSnap.baselineHRVMs = nil
+            loadedSnap.realDaily7Loads = nil
+            loadedSnap.realChronic28Load = nil
+            loadedSnap.latestWorkout = DailyHealthSnapshot.empty().latestWorkout
+            loadedSnap.hasRealWorkout = false
+        }
         if !loadedSnap.hasWatchVO2Max {
             loadedSnap.vo2Max = 0
             loadedSnap.maximalMET = 0
         }
         loadedSnap.hasAnyHealthKitMetric = false
-        loadedSnap.realDaily7Loads = nil
-        loadedSnap.realChronic28Load = nil
 
         let watchOnlyNights = cache.sleepNights.filter { $0.source == .watchOriginal || $0.source == .watchRefined }
 
@@ -1892,17 +2851,17 @@ final class AppState: ObservableObject {
         if let latest = activeSleepNight {
             sleepSyncStatus = .synced(nightCount: watchOnlyNights.count, latestLabel: latest.formattedDuration)
         }
-        // 若清除了旧版 Apple 健康缓存条目或基线/运动字段，立即写回净化后的本地缓存
-        if watchOnlyNights.count != cache.sleepNights.count || hadLegacyHKFields || cache.healthDataSource == .appleHealthHistory {
+        // 若由 v1 升级或清除了旧版 Apple 健康缓存条目，立即写回 v2 纯手表本地缓存
+        if isLegacyV1Cache || watchOnlyNights.count != cache.sleepNights.count || hadLegacyHKFields || cache.healthDataSource == .appleHealthHistory {
             persistHealthCache()
         }
     }
 
-    /// P2-13 修复：在专用串行后台队列合并落盘不可变快照，不阻塞主线程，且显式记录写入错误（绝不旧写覆盖新写）
+    /// P2-13 修复：在专用串行后台队列合并落盘不可变快照（v2 纯手表格式），不阻塞主线程，且显式记录写入错误
     private func persistHealthCache() {
         let watchOnlyNights = sleepNights.filter { $0.source == .watchOriginal || $0.source == .watchRefined }
         let snapshot = PersistedHealthCache(
-            version: 1,
+            version: 2,
             savedAt: Date(),
             healthDataSource: healthDataSource,
             dailySnapshot: dailySnapshot,
@@ -1953,19 +2912,40 @@ final class AppState: ObservableObject {
         let ud = UserDefaults.standard
         if let raw = ud.string(forKey: DefaultsKey.watchFace), let wf = WatchFaceStyle(rawValue: raw) { selectedWatchFace = wf }
         if let data = ud.data(forKey: DefaultsKey.settings), let d = try? JSONDecoder().decode(WatchSettings.self, from: data) { settings = d }
-        if let data = ud.data(forKey: DefaultsKey.alarms), let d = try? JSONDecoder().decode([WatchAlarm].self, from: data), !d.isEmpty { alarms = d }
+        let syncedFromWatch = ud.bool(forKey: DefaultsKey.alarmsSyncedFromWatch)
+        if syncedFromWatch,
+           let data = ud.data(forKey: DefaultsKey.alarms),
+           let d = try? JSONDecoder().decode([WatchAlarm].self, from: data) {
+            alarms = d
+        } else {
+            alarms = []
+            ud.removeObject(forKey: DefaultsKey.alarms)
+        }
         if let data = ud.data(forKey: DefaultsKey.appRules), let d = try? JSONDecoder().decode([NotificationAppRule].self, from: data), !d.isEmpty { appNotificationRules = d }
         if let data = ud.data(forKey: DefaultsKey.stageMapping), let d = try? JSONDecoder().decode(SleepStageEnumMapping.self, from: data) { stageMapping = d }
         if ud.object(forKey: DefaultsKey.appearance) != nil {
             let mode = ud.integer(forKey: DefaultsKey.appearance)
             forceDarkMode = mode == 0 ? nil : (mode == 2)
         }
+        let savedSyncTS = ud.double(forKey: DefaultsKey.last0053SyncAt)
+        if savedSyncTS > 0 {
+            lastSuccessful0053SyncAt = Date(timeIntervalSince1970: savedSyncTS)
+        }
         loadPersistedHealthCache()
+        loadPersistedPendingHealthKitUploadQueue()
     }
 
     private func persistWatchFace() { UserDefaults.standard.set(selectedWatchFace.rawValue, forKey: DefaultsKey.watchFace) }
     private func persistSettings() { if let d = try? JSONEncoder().encode(settings) { UserDefaults.standard.set(d, forKey: DefaultsKey.settings) } }
-    private func persistAlarms() { if let d = try? JSONEncoder().encode(alarms) { UserDefaults.standard.set(d, forKey: DefaultsKey.alarms) } }
+    private func persistAlarms() {
+        guard UserDefaults.standard.bool(forKey: DefaultsKey.alarmsSyncedFromWatch) else {
+            UserDefaults.standard.removeObject(forKey: DefaultsKey.alarms)
+            return
+        }
+        if let d = try? JSONEncoder().encode(alarms) {
+            UserDefaults.standard.set(d, forKey: DefaultsKey.alarms)
+        }
+    }
     private func persistAppRules() { if let d = try? JSONEncoder().encode(appNotificationRules) { UserDefaults.standard.set(d, forKey: DefaultsKey.appRules) } }
     private func persistStageMapping() { if let d = try? JSONEncoder().encode(stageMapping) { UserDefaults.standard.set(d, forKey: DefaultsKey.stageMapping) } }
     private func persistAppearance() {
