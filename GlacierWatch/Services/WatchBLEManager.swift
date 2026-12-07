@@ -239,6 +239,8 @@ final class WatchBLEManager: NSObject, ObservableObject {
         }
         commandRxChannel.onAuthFailure = { [weak self] reason in
             guard let self else { return }
+            // 握手进行中（含 Step 1 -> Step 2 过渡窗）收到旧会话残余 1Hz 加密包属正常现象，绝不能打断当前握手！
+            guard self.connectionPhase != .authenticating else { return }
             if self.sessionKeys == nil {
                 self.onLog?(.info, "[FE95/0051] 收到旧会话加密推送，准备握手同步密钥")
                 self.scheduleAutoHandshakeIfReady(delay: 0.2)
@@ -264,7 +266,8 @@ final class WatchBLEManager: NSObject, ObservableObject {
             self.onActivityDecryptedSlice?(plain, self.sessionEpoch)
         }
         activityRxChannel.onAuthFailure = { [weak self] reason in
-            self?.triggerAutoRehandshakeIfNeeded(reason: reason)
+            guard let self, self.connectionPhase != .authenticating else { return }
+            self.triggerAutoRehandshakeIfNeeded(reason: reason)
         }
         activityRxChannel.onFrameAborted = { [weak self] reason in
             self?.onActivityFrameAborted?(reason)

@@ -187,7 +187,9 @@ final class XiaomiV1RxChannel {
     private func parseEncryptionFlag(_ raw: UInt8) -> Bool? {
         switch raw {
         case 0x01: return true
-        case 0x00: return false
+        // XiaomiBleProtocolV1: 单包明文握手帧 (authWatchNonce / authConfirmed) 使用 0x02 (00 00 02 02)，多包明文使用 0x00；
+        // 0053 与认证后的 0051 因 requireEncryption == true 仍严格拒绝任何明文降级！
+        case 0x00, 0x02: return false
         default: return nil
         }
     }
