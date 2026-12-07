@@ -1858,13 +1858,14 @@ final class AppState: ObservableObject {
             || loadedSnap.baselineHRVMs != nil
             || loadedSnap.realDaily7Loads != nil
             || loadedSnap.realChronic28Load != nil
-            || loadedSnap.latestWorkout != nil
             || loadedSnap.hasRealWorkout
+            || loadedSnap.latestWorkout.activeCalories > 0
+            || loadedSnap.latestWorkout.distanceMeters > 0
             || loadedSnap.stress.hrvBaselineDeltaPercent != 0
         loadedSnap.stress.hrvBaselineDeltaPercent = 0
         loadedSnap.baselineRestingHR = nil
         loadedSnap.baselineHRVMs = nil
-        loadedSnap.latestWorkout = nil
+        loadedSnap.latestWorkout = DailyHealthSnapshot.empty().latestWorkout
         loadedSnap.hasRealWorkout = false
         if !loadedSnap.hasWatchVO2Max {
             loadedSnap.vo2Max = 0
