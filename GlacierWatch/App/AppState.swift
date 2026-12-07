@@ -518,6 +518,16 @@ final class AppState: ObservableObject {
         }
     }
 
+    func installCompiledWatchface(_ compiled: K65CompiledWatchface) {
+        haptic(.medium)
+        appendLog(.info, "[冰川表盘工坊] 编译完成 id=\(compiled.faceID) name=\(compiled.name) size=\(compiled.formattedSizeText) (\(compiled.componentCount) 组件)")
+        if let err = ble.startWatchfaceBinaryInstall(data: compiled.binaryData, fallbackName: "\(compiled.name).bin") {
+            showToast(err, icon: "exclamationmark.triangle.fill")
+        } else {
+            showToast("已生成「\(compiled.name)」(\(compiled.formattedSizeText))，正在刷入 Redmi Watch 2…", icon: "applewatch.watchface")
+        }
+    }
+
     func selectWatchFace(_ style: WatchFaceStyle) {
         haptic(.medium)
         selectedWatchFace = style

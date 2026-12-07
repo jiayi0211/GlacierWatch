@@ -10,6 +10,7 @@ struct ControlWatchfaceTabView: View {
     @State private var showAddAlarmSheet: Bool = false
     @State private var showBodyProfileSheet: Bool = false
     @State private var showWatchfaceFileImporter: Bool = false
+    @State private var showWatchfaceStudioSheet: Bool = false
     @State private var newAlarmDate: Date = Calendar.current.date(bySettingHour: 7, minute: 30, second: 0, of: Date()) ?? Date()
     @State private var newAlarmLabel: String = "每天"
     @State private var newAlarmRepeatMask: UInt8 = 0x7F
@@ -91,6 +92,10 @@ struct ControlWatchfaceTabView: View {
                     }
                 }
             }
+        }
+        .sheet(isPresented: $showWatchfaceStudioSheet) {
+            WatchfaceStudioSheet()
+                .environmentObject(app)
         }
         .sheet(isPresented: $showAddAlarmSheet) {
             NavigationView {
@@ -363,6 +368,23 @@ struct ControlWatchfaceTabView: View {
                 Text("手表表盘管理（真机切换 & 刷入）")
                     .font(.system(size: 13.5, weight: .bold))
                 Spacer()
+                Button {
+                    showWatchfaceStudioSheet = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "wand.and.stars")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text("表盘工坊")
+                            .font(.system(size: 11, weight: .bold))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(Capsule().fill(GlacierTheme.deepBlue))
+                }
+                .buttonStyle(.plain)
+                .disabled(app.ble.watchfaceUploadProgress != nil)
+
                 Button {
                     showWatchfaceFileImporter = true
                 } label: {
