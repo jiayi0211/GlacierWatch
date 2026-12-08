@@ -97,6 +97,12 @@ struct SleepScoreBreakdown: Codable, Equatable, Sendable {
     let interruptionScore: Int
     let interruptionMax: Int
     let commentary: String
+    /// 是否具备夜间中断证据（nil 视为旧版持久化数据 = 有）；无证据时 UI 显示 "--"，总分按 80 分等比折算
+    var interruptionAvailable: Bool? = nil
+    /// 夜间中断是否来自 GlacierWatch 估算分期
+    var interruptionIsEstimated: Bool? = nil
+
+    var hasInterruptionEvidence: Bool { interruptionAvailable ?? true }
 }
 
 struct WeeklySleepBar: Identifiable, Codable, Equatable, Sendable {
@@ -172,6 +178,9 @@ struct SleepNightSummary: Identifiable, Codable, Equatable, Sendable {
     var experimentalAdjustedSegments: [SleepSegment]? = nil
     var experimentalAdjustmentNote: String? = nil
     var sourceFileIDHex: String? = nil
+    /// GlacierWatch 手机端估算分期（仅在无原厂分期时存在；非原厂、绝不写入 Apple 健康）
+    var estimatedSegments: [SleepSegment]? = nil
+    var estimatedStagesNote: String? = nil
 
     var score: Int { scoreBreakdown.totalScore }
 

@@ -718,6 +718,8 @@ enum HealthSignalRefinementEngine {
         let hrv: HRVAnalysis
         let respiratorySamples: [SleepRespSample]
         let heartRateSamples: [TimedU8Sample]
+        /// 无原厂分期时由 GlacierWatch 手机端估算的分期（严格隔离：不进入 originalSegments、不写入 Apple 健康）
+        var estimatedStages: GlacierSleepStager.Estimate? = nil
     }
 
     static func fuseSleep(
@@ -1018,6 +1020,18 @@ enum HealthSignalRefinementEngine {
             note = "睡眠分期核验：K65 原厂分期完整且与同步活动度一致"
         }
 
+        // K65 固件四分期依赖小米运动健康回写；无原厂分期时在手机端估算，结果单独存放并明确标注
+        let estimatedStages: GlacierSleepStager.Estimate? = (isUnstagedOnly && !isBedWindowOnly)
+            ? GlacierSleepStager.estimate(
+                bedTime: origBed,
+                wakeTime: origWake,
+                sleepIntervals: finalUnstagedIntervals,
+                heartRateSamples: hrSamples,
+                rrPackets: rrPackets,
+                minuteRecords: nightMinutes
+            )
+            : nil
+
         return SleepFusionResult(
             bedTime: origBed,
             wakeTime: origWake,
@@ -1039,7 +1053,8 @@ enum HealthSignalRefinementEngine {
             oxygen: oxygen,
             hrv: hrv,
             respiratorySamples: respSamples,
-            heartRateSamples: hrSamples
+            heartRateSamples: hrSamples,
+            estimatedStages: estimatedStages
         )
     }
 
@@ -1696,14 +1711,49 @@ enum HealthSignalRefinementEngine {
             }
             return 0
         }()
-        let awakeMins = segs.filter { $0.stage == .awake }.reduce(0) { $0 + $1.durationMinutes }
+        // 夜间中断证据来源：原厂分期清醒段 > 入睡/醒来事件间隙 > GlacierWatch 估算；均无则标记未知，绝不默认满分
+        let eventGapAwakeMins: Int? = {
+            guard segs.isEmpty, fusion.unstagedIntervals.count >= 2,
+                  let first = fusion.unstagedIntervals.first,
+                  let lastEnd = fusion.unstagedIntervals.map(\.end).max() else { return nil }
+            let spanMins = Int((lastEnd.timeIntervalSince(first.start) / 60.0).rounded())
+            let asleep = fusion.unstagedIntervals.reduce(0) { $0 + $1.durationMinutes }
+            return max(0, spanMins - asleep)
+        }()
+        let awakeMins: Int
+        let interruptionAvailable: Bool
+        let interruptionIsEstimated: Bool
+        if !segs.isEmpty {
+            awakeMins = segs.filter { $0.stage == .awake }.reduce(0) { $0 + $1.durationMinutes }
+            interruptionAvailable = true
+            interruptionIsEstimated = false
+        } else if let gap = eventGapAwakeMins {
+            awakeMins = gap
+            interruptionAvailable = true
+            interruptionIsEstimated = false
+        } else if let est = fusion.estimatedStages {
+            awakeMins = est.awakeMinutes
+            interruptionAvailable = true
+            interruptionIsEstimated = true
+        } else {
+            awakeMins = 0
+            interruptionAvailable = false
+            interruptionIsEstimated = false
+        }
 
         let scoreBasisMins = totalAsleep > 0 ? totalAsleep : Int((fusion.wakeTime.timeIntervalSince(fusion.bedTime) / 60.0).rounded())
         let durScore = fusion.isBedWindowOnly ? 0 : min(50, max(12, Int((Double(scoreBasisMins) / 480.0 * 50.0).rounded())))
         let bedHour = Calendar.current.component(.hour, from: fusion.bedTime)
         let bedScore = fusion.isBedWindowOnly ? 0 : ((bedHour >= 21 || bedHour <= 0) ? 28 : (bedHour == 1 ? 22 : 16))
-        let intScore = fusion.isBedWindowOnly ? 0 : max(8, 20 - min(12, awakeMins / 5))
-        let totalScore = fusion.isBedWindowOnly ? 0 : min(100, durScore + bedScore + intScore)
+        let intScore = (fusion.isBedWindowOnly || !interruptionAvailable) ? 0 : max(8, 20 - min(12, awakeMins / 5))
+        let totalScore: Int = {
+            if fusion.isBedWindowOnly { return 0 }
+            if !interruptionAvailable {
+                // 缺夜间中断证据：按已知 80 分满分等比折算，不虚增 20/20
+                return min(100, Int((Double(durScore + bedScore) / 80.0 * 100.0).rounded()))
+            }
+            return min(100, durScore + bedScore + intScore)
+        }()
         let grade = fusion.isBedWindowOnly ? "窗口" : (totalScore >= 85 ? "高" : (totalScore >= 70 ? "良" : "偏低"))
 
         let fmt = DateFormatter()
@@ -1778,7 +1828,9 @@ enum HealthSignalRefinementEngine {
                 bedtimeMax: 30,
                 interruptionScore: intScore,
                 interruptionMax: 20,
-                commentary: "\(fusion.note) · \(fusion.oxygen.resolutionNote)"
+                commentary: "\(fusion.note) · \(fusion.oxygen.resolutionNote)",
+                interruptionAvailable: interruptionAvailable,
+                interruptionIsEstimated: interruptionIsEstimated
             ),
             avgSpO2: fusion.oxygen.filteredAverage, // 缺失时保持 nil，绝不捏造 97%
             avgBedtimeText: avgBedtimeText,
@@ -1797,7 +1849,9 @@ enum HealthSignalRefinementEngine {
             originalStats: fusion.originalStats,
             experimentalAdjustedSegments: fusion.isExperimentalAdjusted ? fusion.refinedSegments : nil,
             experimentalAdjustmentNote: fusion.experimentalAdjustmentNote,
-            sourceFileIDHex: fusion.sourceFileIDHex
+            sourceFileIDHex: fusion.sourceFileIDHex,
+            estimatedSegments: fusion.estimatedStages?.segments,
+            estimatedStagesNote: fusion.estimatedStages?.note
         )
     }
 

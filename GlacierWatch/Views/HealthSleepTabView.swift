@@ -243,7 +243,37 @@ struct HealthSleepTabView: View {
     private func populatedSleepSection(night: SleepNightSummary) -> some View {
         let sb = night.scoreBreakdown
         let useExperimental = app.showExperimentalSleepRefinement && night.experimentalAdjustedSegments != nil
+        // 无原厂分期时展示 GlacierWatch 估算分期（明确标注、不写入 Apple 健康）
+        let estimatedSegs: [SleepSegment]? = (night.segments.isEmpty && !night.isBedWindowOnly) ? night.estimatedSegments : nil
+        let useEstimated = !useExperimental && !(estimatedSegs ?? []).isEmpty
+        let sourceBadge: String = {
+            if !night.segments.isEmpty || night.source != .watchOriginal { return night.source.badgeLabel }
+            if useEstimated { return "估算分期" }
+            return "手表时长"
+        }()
         let displayNight: SleepNightSummary = {
+            if useEstimated, let est = estimatedSegs {
+                return SleepNightSummary(
+                    id: night.id,
+                    title: night.title,
+                    bedTime: est.first?.start ?? night.bedTime,
+                    wakeTime: est.map(\.end).max() ?? night.wakeTime,
+                    scoreBreakdown: night.scoreBreakdown,
+                    avgSpO2: night.avgSpO2,
+                    avgBedtimeText: night.avgBedtimeText,
+                    lastBedtimeText: night.lastBedtimeText,
+                    segments: est,
+                    respiratoryBuckets: night.respiratoryBuckets,
+                    sleepHeartRateBuckets: night.sleepHeartRateBuckets,
+                    bedtimeConsistencyHours: night.bedtimeConsistencyHours,
+                    weeklyBars: night.weeklyBars,
+                    stableSessionKey: night.stableSessionKey,
+                    source: night.source,
+                    isNap: night.isNap,
+                    originalStats: night.originalStats,
+                    sourceFileIDHex: night.sourceFileIDHex
+                )
+            }
             guard useExperimental, let expSegs = night.experimentalAdjustedSegments else { return night }
             return SleepNightSummary(
                 id: night.id,
@@ -268,7 +298,9 @@ struct HealthSleepTabView: View {
                 originalStats: night.originalStats,
                 experimentalAdjustedSegments: night.experimentalAdjustedSegments,
                 experimentalAdjustmentNote: night.experimentalAdjustmentNote,
-                sourceFileIDHex: night.sourceFileIDHex
+                sourceFileIDHex: night.sourceFileIDHex,
+                estimatedSegments: night.estimatedSegments,
+                estimatedStagesNote: night.estimatedStagesNote
             )
         }()
 
@@ -361,7 +393,7 @@ struct HealthSleepTabView: View {
                             Text(sb.gradeText)
                                 .font(.title3.weight(.semibold))
                                 .foregroundColor(.primary)
-                            Text(night.source.badgeLabel)
+                            Text(sourceBadge)
                                 .font(.caption2.weight(.semibold))
                                 .foregroundColor(GlacierTheme.opticalBlue)
                                 .padding(.horizontal, 6)
@@ -378,7 +410,13 @@ struct HealthSleepTabView: View {
                             Divider().opacity(0.45)
                             factorLine(dot: GlacierTheme.mint, label: "就寝规律", score: sb.bedtimeScore, max: sb.bedtimeMax)
                             Divider().opacity(0.45)
-                            factorLine(dot: GlacierTheme.coral, label: "夜间中断", score: sb.interruptionScore, max: sb.interruptionMax)
+                            factorLine(
+                                dot: GlacierTheme.coral,
+                                label: sb.interruptionIsEstimated == true ? "夜间中断·估算" : "夜间中断",
+                                score: sb.interruptionScore,
+                                max: sb.interruptionMax,
+                                unavailable: !sb.hasInterruptionEvidence
+                            )
                         }
                     }
                 }
@@ -423,6 +461,21 @@ struct HealthSleepTabView: View {
                     Text(expNote)
                         .font(.caption2)
                         .foregroundColor(GlacierTheme.opticalBlue)
+                }
+
+                if useEstimated {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("GlacierWatch 估算")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.orange.opacity(0.14)))
+                        Text(night.estimatedStagesNote ?? "非原厂分期，不写入 Apple 健康")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 if !displayNight.segments.isEmpty {
@@ -950,14 +1003,14 @@ struct HealthSleepTabView: View {
 
     // MARK: - Quiet Reusable Helpers
 
-    private func factorLine(dot: Color, label: String, score: Int, max: Int) -> some View {
+    private func factorLine(dot: Color, label: String, score: Int, max: Int, unavailable: Bool = false) -> some View {
         HStack(spacing: 7) {
             Circle().fill(dot).frame(width: 5.5, height: 5.5)
             Text(label)
                 .font(.caption)
                 .foregroundColor(.secondary)
             Spacer()
-            Text("\(score)")
+            Text(unavailable ? "--" : "\(score)")
                 .font(.system(size: 14, weight: .semibold))
                 .monospacedDigit()
                 .foregroundColor(.primary)
