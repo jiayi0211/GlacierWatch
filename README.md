@@ -53,3 +53,9 @@ git push -u origin main
 ## 三、后续正式上架 App Store
 
 真机联调稳定后，在 GitHub Actions 手动触发工作流并选择 **`Release-AppStore`**（自动裁剪协议实验室），改好 `project.yml` 中的专属 `PRODUCT_BUNDLE_IDENTIFIER`，备齐实拍蓝牙连接演示视频与静态隐私政策网址即可提审。
+
+---
+
+## 四、当前进度、已知问题与全盘计划
+
+详见 [ROADMAP.md](ROADMAP.md)。
